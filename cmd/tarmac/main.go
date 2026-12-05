@@ -8,7 +8,7 @@ import (
 	"github.com/danexpo/tarmac/internal/config"
 )
 
-var version = "0.3.0-dev"
+var version = "0.4.0-dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -45,6 +45,8 @@ func main() {
 		err = runBudget(os.Args[2:])
 	case "bench":
 		err = runBench(os.Args[2:])
+	case "gate":
+		err = runGate(os.Args[2:])
 	case "discover":
 		err = runDiscover(os.Args[2:])
 	case "join":
@@ -122,6 +124,9 @@ Usage:
   tarmac agent       --node <id> --coordinator <url> --cluster-key <file> --recipes <dir>
   tarmac validate    --config <coordinator.yaml> [--recipes <dir>]
   tarmac bench       --model <id> [--recipe NAME] [--node ID] [--prompt-tokens 2048] [--output-tokens 128] [--runs 2] [--concurrency 1] [--write-priors DIR] [--json]
+  tarmac gate        --model <id> [--recipe NAME] [--node ID] [--ref RECIPE[@NODE]] [--checks all|list] [--ledger PATH] [--note LABEL] [--json]
+  tarmac gate diff   [--ledger PATH] [--model ID] [--recipe NAME] [--baseline ID] [--candidate ID] [--fail-on-regression] [--json]
+  tarmac gate history [--ledger PATH] [--model ID] [--recipe NAME] [--last 20] [--json]
   tarmac status      [--url URL] [--key-file PATH] [--json]
   tarmac explain     <req-id> [--url URL] [--key-file PATH] [--json]
   tarmac budget      --model <id> [--priority batch|agent|interactive]

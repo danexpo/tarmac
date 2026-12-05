@@ -261,6 +261,12 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 			}
 
 			// --- Branch B: Cold Recipe ---
+			// External recipes are managed outside Tarmac and cannot be cold-started.
+			if recipe.Lifecycle.Driver == "external" {
+				ce.RejectReason = "external recipe is not running"
+				allEvals = append(allEvals, evaluated{explain: ce})
+				continue
+			}
 			// Check if already reserved by a pending start on this node (singleflight).
 			for _, res := range node.PendingReservations {
 				if res.Recipe == rName {

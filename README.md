@@ -66,7 +66,7 @@ The dashboard is **read-only by default** for safe LAN viewing. Click **Admin** 
   - Manages backend lifecycles via `systemd-scope` (Linux cgroups + `MemoryMax`/`MemorySwapMax`), **`process`** (zero-systemd direct process-group runner for containers, macOS, Windows, and minimal Linux with PID start-time validation and graceful `stop_timeout_s` teardown), `systemd-unit`, or `external` attach, plus `foreign_busy` protection for unmanaged GPU workloads.
 - **Whole-card GPU/RAM leases:** Reserve one GPU, all GPUs, or a specific PCI device on any node — Tarmac drains/unloads conflicting models and blocks new routes until the command exits or the lease is released/expires.
 - **Protocol & service support:** OpenAI Chat Completions, Completions, Embeddings, stateless OpenAI Responses, Anthropic Messages + `count_tokens`, HTTP+WebSocket service passthrough (`/upstream/<service>/*` for ComfyUI, etc.), and `llama-swap`-compatible status/pause endpoints.
-- **Zero-config LAN onboarding & fleet calibration:** `tarmac init` scaffolds keys & starter recipes, `tarmac discover` / `tarmac join` pairs new GPU nodes over the LAN with single-use join tokens, and `tarmac bench --write-priors` measures real prefill/decode speeds across every node and updates recipe priors in place while preserving YAML comments.
+- **Zero-config LAN onboarding, fleet calibration & quality gate:** `tarmac init` scaffolds keys & starter recipes, `tarmac discover` / `tarmac join` pairs new GPU nodes over the LAN with single-use join tokens, `tarmac bench --write-priors` calibrates recipe priors in place, and `tarmac gate` runs a fast ~3-min correctness, tool-calling, thinking-effort, KV-cache, needle-recall, and cross-recipe parity (`--ref`) gate with an append-only JSONL ledger & `tarmac gate diff`.
 - **Engine agnostic + Prometheus & Grafana:** Recipes can launch `llama-server`, [Chinook](https://github.com/danexpo/chinook), `vLLM`, `SGLang`, `Ollama`, or any OpenAI-compatible HTTP backend (`/slots` automatically backs off cleanly on 404/405/501), and the coordinator exports native Prometheus gauges on `/metrics` with a ready-to-import 23-panel [Grafana dashboard](examples/grafana/tarmac-fleet-dashboard.json).
 - **Single static binary:** `CGO_ENABLED=0` Go binary with one external dependency (`gopkg.in/yaml.v3`) and zero-downtime `tarmac reload` / `SIGHUP` config hot-reload.
 
@@ -169,6 +169,11 @@ tarmac join --mint [--ttl 10m]                     # Mint a one-time join token 
 tarmac join --token <tok> [--coordinator URL]      # Pair a new GPU host automatically
 tarmac bench --model <id> [--concurrency N] [--write-priors <dir>] [--json]
                                                    # Benchmark nodes & calibrate recipe priors in place
+tarmac gate --model <id> [--recipe NAME] [--node ID] [--ref RECIPE[@NODE]] [--ledger PATH]
+                                                   # Fast correctness, tool/thinking/cache/needle/parity gate
+tarmac gate diff [--ledger PATH] [--model ID] [--fail-on-regression]
+                                                   # Compare two gate runs & flag regressions/metric deltas
+tarmac gate history [--ledger PATH] [--last 20]    # View recent gate runs from the JSONL ledger
 tarmac status [--json]                             # Fleet nodes, GPUs, instances, speeds, leases
 tarmac budget --model <id> [--priority agent|batch|interactive]
                                                    # Live concurrency & recommended_subagents
