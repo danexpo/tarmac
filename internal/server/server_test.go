@@ -169,7 +169,7 @@ func TestDashboardEndpointsAndSessionTracking(t *testing.T) {
 	// 1) Embedded HTML served at / on stats listener.
 	uiRec := httptest.NewRecorder()
 	statsH.ServeHTTP(uiRec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if uiRec.Code != http.StatusOK || !strings.Contains(uiRec.Body.String(), "Tarmac Fleet Observatory") {
+	if uiRec.Code != http.StatusOK || !strings.Contains(uiRec.Body.String(), "<title>Tarmac</title>") {
 		t.Fatalf("expected dashboard HTML at /, got %d", uiRec.Code)
 	}
 

@@ -3,25 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tarmac — Live Fleet Dashboard</title>
+<title>Tarmac</title>
 <style>
   :root {
-    --bg: #0a0e17;
-    --surface: #111827;
-    --surface-2: #172033;
-    --border: #233048;
-    --text: #e5edf7;
-    --muted: #8b9bb4;
-    --emerald: #22c55e;
-    --emerald-bg: rgba(34, 197, 94, 0.14);
+    --bg: #0b0f17;
+    --surface: #111826;
+    --surface-2: #161f31;
+    --border: #1f2b40;
+    --text: #e6eef8;
+    --muted: #8494ad;
+    --green: #22c55e;
+    --green-bg: rgba(34, 197, 94, 0.14);
     --amber: #f59e0b;
     --amber-bg: rgba(245, 158, 11, 0.15);
     --sky: #38bdf8;
-    --sky-bg: rgba(56, 189, 248, 0.14);
     --rose: #fb7185;
     --rose-bg: rgba(251, 113, 133, 0.15);
-    --violet: #a78bfa;
-    --violet-bg: rgba(167, 139, 250, 0.14);
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
   }
@@ -36,19 +33,21 @@
     -webkit-font-smoothing: antialiased;
   }
   .wrap {
-    max-width: 1380px;
+    max-width: 980px;
     margin: 0 auto;
-    padding: 16px 18px 40px;
+    padding: 18px 16px 36px;
   }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .muted { color: var(--muted); }
+
+  /* Compact Header + Inline Stats */
   header {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding-bottom: 14px;
-    margin-bottom: 16px;
-    border-bottom: 1px solid var(--border);
+    margin-bottom: 18px;
   }
   .brand {
     display: flex;
@@ -56,137 +55,96 @@
     gap: 10px;
   }
   .logo {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
     background: linear-gradient(135deg, #0ea5e9, #22c55e);
     display: grid;
     place-items: center;
     font-weight: 800;
     font-family: var(--mono);
     color: #06121f;
-    font-size: 15px;
+    font-size: 14px;
   }
   h1 {
     margin: 0;
-    font-size: 18px;
+    font-size: 16px;
     font-weight: 700;
     letter-spacing: -0.02em;
   }
-  .subtitle {
-    color: var(--muted);
-    font-size: 12px;
+  .stat-pills {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 12.5px;
   }
+  .stat-item { display: inline-flex; align-items: baseline; gap: 5px; }
+  .stat-item strong { font-size: 14px; font-weight: 700; }
   .controls {
     display: flex;
     align-items: center;
     gap: 8px;
-    flex-wrap: wrap;
   }
   .live-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 10px;
+    padding: 3px 9px;
     border-radius: 999px;
     font-family: var(--mono);
     font-size: 11px;
     font-weight: 600;
-    background: var(--emerald-bg);
-    color: var(--emerald);
-    border: 1px solid rgba(34, 197, 94, 0.3);
+    background: var(--green-bg);
+    color: var(--green);
   }
-  .live-pill.paused { background: var(--amber-bg); color: var(--amber); border-color: rgba(245, 158, 11, 0.35); }
-  .live-pill.err { background: var(--rose-bg); color: var(--rose); border-color: rgba(251, 113, 133, 0.35); }
-  .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: currentColor;
-  }
+  .live-pill.paused { background: var(--amber-bg); color: var(--amber); }
+  .live-pill.err { background: var(--rose-bg); color: var(--rose); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
   .live-pill:not(.paused):not(.err) .dot { animation: pulse 1.6s infinite; }
   @keyframes pulse {
-    0%, 100% { opacity: 1; transform: scale(1); }
-    50% { opacity: 0.35; transform: scale(0.8); }
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.3; }
   }
   button {
-    background: var(--surface-2);
-    color: var(--text);
+    background: var(--surface);
+    color: var(--muted);
     border: 1px solid var(--border);
-    border-radius: 7px;
-    padding: 5px 11px;
+    border-radius: 6px;
+    padding: 4px 10px;
     font-size: 12px;
-    font-weight: 500;
     cursor: pointer;
   }
-  button:hover { border-color: #3a4e73; background: #1d2940; }
-  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-  .muted { color: var(--muted); }
+  button:hover { color: var(--text); border-color: #334666; }
 
-  /* KPI Strip */
-  .kpis {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-    gap: 10px;
-    margin-bottom: 16px;
-  }
-  .kpi {
+  /* Cards */
+  .card {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 10px;
-    padding: 12px 14px;
-  }
-  .kpi-label {
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--muted);
-    margin-bottom: 4px;
-  }
-  .kpi-val {
-    font-family: var(--mono);
-    font-size: 22px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-  }
-  .kpi-sub {
-    font-size: 11px;
-    color: var(--muted);
-    margin-top: 2px;
-    font-family: var(--mono);
-  }
-
-  /* Panels */
-  .panel {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    margin-bottom: 16px;
+    margin-bottom: 14px;
     overflow: hidden;
   }
-  .panel-head {
+  .card-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 10px 14px;
-    background: rgba(255, 255, 255, 0.02);
+    gap: 10px;
+    padding: 9px 14px;
     border-bottom: 1px solid var(--border);
   }
-  .panel-title {
-    font-size: 12px;
+  .card-title {
+    font-size: 11.5px;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: #c8d6ea;
+    color: #b7c6dc;
   }
-  .panel-body { padding: 12px 14px; }
+
+  /* Tables */
   .table-wrap { overflow-x: auto; }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-  }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th {
     text-align: left;
     font-size: 10.5px;
@@ -194,28 +152,22 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: var(--muted);
-    padding: 7px 10px;
+    padding: 7px 14px;
     border-bottom: 1px solid var(--border);
     white-space: nowrap;
   }
   td {
-    padding: 8px 10px;
-    border-bottom: 1px solid rgba(35, 48, 72, 0.55);
+    padding: 9px 14px;
+    border-bottom: 1px solid rgba(31, 43, 64, 0.55);
     vertical-align: middle;
     white-space: nowrap;
   }
   tr:last-child td { border-bottom: none; }
   tbody tr.clickable { cursor: pointer; }
-  tbody tr.clickable:hover { background: rgba(56, 189, 248, 0.06); }
-  tbody tr.selected { background: rgba(56, 189, 248, 0.13); }
-  .reason-cell {
-    white-space: normal;
-    max-width: 340px;
-    color: var(--muted);
-    font-size: 11.5px;
-  }
+  tbody tr.clickable:hover { background: rgba(56, 189, 248, 0.05); }
+  tbody tr.selected { background: rgba(56, 189, 248, 0.12); }
 
-  /* Badges */
+  /* Badges & Chips */
   .badge {
     display: inline-flex;
     align-items: center;
@@ -226,12 +178,10 @@
     font-size: 11px;
     font-weight: 600;
   }
-  .b-green { background: var(--emerald-bg); color: var(--emerald); }
+  .b-green { background: var(--green-bg); color: var(--green); }
   .b-amber { background: var(--amber-bg); color: var(--amber); }
-  .b-sky { background: var(--sky-bg); color: var(--sky); }
   .b-rose { background: var(--rose-bg); color: var(--rose); }
-  .b-violet { background: var(--violet-bg); color: var(--violet); }
-  .b-muted { background: rgba(139, 155, 180, 0.14); color: var(--muted); }
+  .b-muted { background: rgba(132, 148, 173, 0.13); color: var(--muted); }
 
   .sess-chip {
     display: inline-flex;
@@ -244,166 +194,148 @@
     border-radius: 5px;
     border: 1px solid transparent;
   }
-  .sess-swatch {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
+  .sess-swatch { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .client-tag { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: 6px; }
 
-  /* Bars & slot pips */
-  .bar-wrap {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    min-width: 105px;
-  }
-  .bar {
-    flex: 1;
-    height: 6px;
-    background: #1d293e;
-    border-radius: 999px;
-    overflow: hidden;
-    min-width: 56px;
-  }
-  .bar-fill {
-    height: 100%;
-    border-radius: 999px;
-    background: var(--sky);
-    transition: width 0.25s ease;
-  }
-  .bar-fill.green { background: var(--emerald); }
-  .bar-fill.amber { background: var(--amber); }
-  .bar-fill.rose { background: var(--rose); }
-
-  .pips {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    margin-right: 6px;
-  }
-  .pip {
-    width: 8px;
-    height: 12px;
-    border-radius: 2px;
-    border: 1px solid #354768;
-    background: transparent;
-  }
-  .pip.used {
-    background: var(--emerald);
-    border-color: var(--emerald);
-  }
-
-  /* Nodes grid */
+  /* Nodes */
   .nodes-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(430px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
     gap: 14px;
-    margin-bottom: 16px;
+    margin-bottom: 14px;
   }
-  @media (max-width: 520px) {
+  @media (max-width: 480px) {
     .nodes-grid { grid-template-columns: 1fr; }
-    .wrap { padding: 12px 10px 32px; }
+    .wrap { padding: 12px 10px 28px; }
   }
   .node-card {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 10px;
-    overflow: hidden;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
-  .node-head {
+  .node-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 10px 14px;
-    background: rgba(255, 255, 255, 0.025);
-    border-bottom: 1px solid var(--border);
+    gap: 8px;
   }
   .node-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
     font-family: var(--mono);
     font-size: 14px;
     font-weight: 700;
   }
-  .node-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
-  .ram-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    font-size: 11.5px;
+  .health-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green);
   }
-  .gpu-list { display: flex; flex-direction: column; gap: 7px; }
-  .gpu-row {
+  .health-dot.warn { background: var(--amber); }
+  .health-dot.off { background: var(--rose); }
+  .hw-line {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .inst-list { display: flex; flex-direction: column; gap: 6px; }
+  .inst-row {
     background: var(--surface-2);
-    border: 1px solid rgba(35, 48, 72, 0.85);
+    border: 1px solid rgba(31, 43, 64, 0.9);
     border-radius: 7px;
     padding: 8px 10px;
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-  }
-  .gpu-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-family: var(--mono);
-    font-size: 11.5px;
-  }
-  .gpu-stats {
-    display: flex;
-    align-items: center;
     gap: 10px;
-    font-family: var(--mono);
-    font-size: 11.5px;
-  }
-  .recipes-strip {
-    display: flex;
     flex-wrap: wrap;
-    gap: 5px;
-    align-items: center;
   }
-  .recipe-pill {
-    font-family: var(--mono);
-    font-size: 10.5px;
-    padding: 2px 6px;
-    border-radius: 4px;
-    background: rgba(139, 155, 180, 0.09);
-    border: 1px solid rgba(139, 155, 180, 0.2);
-    color: var(--muted);
-  }
-  .recipe-pill.warm {
-    background: var(--emerald-bg);
-    border-color: rgba(34, 197, 94, 0.35);
-    color: var(--emerald);
-  }
-  .recipe-pill.starting {
-    background: var(--amber-bg);
-    border-color: rgba(245, 158, 11, 0.4);
-    color: var(--amber);
-  }
+  .pips { display: inline-flex; align-items: center; gap: 3px; margin-right: 6px; }
+  .pip { width: 7px; height: 11px; border-radius: 2px; border: 1px solid #354768; }
+  .pip.used { background: var(--green); border-color: var(--green); }
+
   .lease-box {
     background: var(--rose-bg);
     border: 1px solid rgba(251, 113, 133, 0.35);
     border-radius: 7px;
-    padding: 7px 10px;
+    padding: 6px 10px;
     font-family: var(--mono);
     font-size: 11.5px;
     color: #fecdd3;
   }
-  .empty {
-    color: var(--muted);
-    font-size: 12px;
-    padding: 10px 4px;
-  }
-  .filter-bar {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
+  .queue-bar {
+    background: var(--amber-bg);
+    border-top: 1px solid rgba(245, 158, 11, 0.25);
+    padding: 7px 14px;
+    font-family: var(--mono);
     font-size: 11.5px;
+    color: #fde68a;
   }
+
+  /* Collapsible Detail Drawers */
+  details.drawer {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    margin-bottom: 12px;
+    overflow: hidden;
+  }
+  details.drawer summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 10px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    user-select: none;
+  }
+  details.drawer summary::-webkit-details-marker { display: none; }
+  details.drawer summary:hover { color: var(--text); }
+  details.drawer[open] summary { border-bottom: 1px solid var(--border); color: var(--text); }
+  .caret { display: inline-block; width: 14px; font-family: var(--mono); transition: transform 0.15s; }
+  details.drawer[open] .caret { transform: rotate(90deg); }
+
+  .bar {
+    display: inline-block;
+    width: 64px;
+    height: 5px;
+    background: #1d293e;
+    border-radius: 999px;
+    overflow: hidden;
+    vertical-align: middle;
+    margin-right: 6px;
+  }
+  .bar-fill { height: 100%; background: var(--sky); }
+  .bar-fill.green { background: var(--green); }
+  .bar-fill.amber { background: var(--amber); }
+
+  .recipe-pill {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    margin: 2px 4px 2px 0;
+    background: rgba(132, 148, 173, 0.09);
+    border: 1px solid rgba(132, 148, 173, 0.2);
+    color: var(--muted);
+  }
+  .recipe-pill.warm { background: var(--green-bg); border-color: rgba(34, 197, 94, 0.35); color: var(--green); }
+  .empty { color: var(--muted); font-size: 12px; padding: 12px 14px; }
+  .reason-cell { white-space: normal; max-width: 320px; color: var(--muted); font-size: 11.5px; }
 </style>
 </head>
 <body>
@@ -411,58 +343,51 @@
   <header>
     <div class="brand">
       <div class="logo">T</div>
-      <div>
-        <h1>Tarmac Fleet Observatory</h1>
-        <div class="subtitle mono" id="metaLine">connecting…</div>
-      </div>
+      <h1>Tarmac</h1>
+      <div class="stat-pills" id="statPills"></div>
     </div>
     <div class="controls">
-      <span class="live-pill" id="livePill"><span class="dot"></span><span id="liveText">LIVE 1.5s</span></span>
+      <span class="live-pill" id="livePill"><span class="dot"></span><span id="liveText">LIVE</span></span>
       <button id="toggleBtn" type="button">Pause</button>
-      <button id="refreshBtn" type="button">Refresh</button>
     </div>
   </header>
 
-  <section class="kpis" id="kpiStrip"></section>
-
-  <section class="panel">
-    <div class="panel-head">
-      <span class="panel-title">Live Delegates &amp; Sessions</span>
-      <span class="filter-bar" id="sessionFilterBar">
-        <span class="muted">Click a session to filter streams &amp; completions</span>
-      </span>
+  <section class="card">
+    <div class="card-head">
+      <span class="card-title">Delegates &amp; Active Sessions</span>
+      <span class="mono muted" id="sessionsMeta"></span>
     </div>
-    <div class="table-wrap" id="sessionsBody"></div>
-  </section>
-
-  <section class="panel">
-    <div class="panel-head">
-      <span class="panel-title">In-Flight &amp; Queued Streams</span>
-      <span class="mono muted" id="streamsCount">0 active</span>
-    </div>
-    <div class="table-wrap" id="streamsBody"></div>
+    <div class="table-wrap" id="delegatesBody"></div>
+    <div id="queueBar"></div>
   </section>
 
   <section class="nodes-grid" id="nodesGrid"></section>
 
-  <section class="panel">
-    <div class="panel-head">
-      <span class="panel-title">Recent Completions</span>
-      <span class="mono muted" id="recentCount">0 turns</span>
-    </div>
+  <details class="drawer" id="recentDrawer">
+    <summary>
+      <span><span class="caret">▸</span> Recent Turns</span>
+      <span class="mono" id="recentSummary">0</span>
+    </summary>
     <div class="table-wrap" id="recentBody"></div>
-  </section>
+  </details>
+
+  <details class="drawer" id="detailsDrawer">
+    <summary>
+      <span><span class="caret">▸</span> Fleet Hardware &amp; Recipes</span>
+      <span class="mono" id="detailsSummary"></span>
+    </summary>
+    <div id="detailsBody"></div>
+  </details>
 </div>
 
 <script>
 (() => {
   const PALETTE = [
     '#38bdf8', '#22c55e', '#f59e0b', '#a78bfa',
-    '#fb7185', '#2dd4bf', '#f97316', '#60a5fa',
-    '#e879f9', '#84cc16', '#facc15', '#34d399'
+    '#fb7185', '#2dd4bf', '#f97316', '#60a5fa'
   ];
   let paused = false;
-  let timer = null;
+  let showIdle = false;
   let selectedSession = null;
   let lastData = null;
 
@@ -471,348 +396,227 @@
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     }[c]));
   }
-
   function sessColor(sid) {
     let h = 0;
     for (let i = 0; i < sid.length; i++) h = (h * 31 + sid.charCodeAt(i)) >>> 0;
     return PALETTE[h % PALETTE.length];
   }
-
   function sessChip(sid) {
     const col = sessColor(sid || 'anon');
-    return `<span class="sess-chip" style="background:${col}1f;border-color:${col}55;color:${col}"><span class="sess-swatch" style="background:${col}"></span>${esc(sid || 'anon')}</span>`;
+    return `<span class="sess-chip" style="background:${col}1f;border-color:${col}50;color:${col}"><span class="sess-swatch" style="background:${col}"></span>${esc(sid || 'anon')}</span>`;
   }
-
   function fmtTok(n) {
     if (!n || n <= 0) return '0';
     if (n >= 100000) return (n / 1000).toFixed(0) + 'K';
     if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
     return String(n);
   }
-
   function fmtDur(s) {
     if (s == null || isNaN(s)) return '—';
     if (s < 60) return s.toFixed(1) + 's';
     const m = Math.floor(s / 60);
-    const rem = Math.round(s % 60);
-    if (m < 60) return `${m}m ${rem}s`;
-    const h = Math.floor(m / 60);
-    return `${h}h ${m % 60}m`;
+    return m < 60 ? `${m}m ${Math.round(s % 60)}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
   }
-
   function fmtAgo(s) {
     if (s == null || s < 1) return 'now';
     if (s < 60) return Math.round(s) + 's ago';
     if (s < 3600) return Math.round(s / 60) + 'm ago';
     return (s / 3600).toFixed(1) + 'h ago';
   }
-
   function fmtTime(iso) {
     if (!iso) return '—';
     const d = new Date(iso);
-    if (isNaN(d.getTime())) return '—';
-    return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  }
-
-  function prioBadge(p) {
-    if (p === 'interactive') return '<span class="badge b-violet">interactive</span>';
-    if (p === 'agent') return '<span class="badge b-sky">agent</span>';
-    if (p === 'batch') return '<span class="badge b-muted">batch</span>';
-    return `<span class="badge b-muted">${esc(p || '—')}</span>`;
-  }
-
-  function statusBadge(st) {
-    if (st === 'generating') return '<span class="badge b-green">● GENERATING</span>';
-    if (st === 'between_turns') return '<span class="badge b-amber">◐ BETWEEN TURNS</span>';
-    return '<span class="badge b-muted">○ IDLE</span>';
-  }
-
-  function healthBadge(h) {
-    if (h === 'healthy') return '<span class="badge b-green">HEALTHY</span>';
-    if (h === 'draining') return '<span class="badge b-amber">DRAINING</span>';
-    if (h === 'suspect') return '<span class="badge b-amber">SUSPECT</span>';
-    return `<span class="badge b-rose">${esc((h || 'offline').toUpperCase())}</span>`;
-  }
-
-  function barHTML(pct, cls) {
-    const clamped = Math.max(0, Math.min(100, pct || 0));
-    return `<div class="bar"><div class="bar-fill ${cls || ''}" style="width:${clamped.toFixed(1)}%"></div></div>`;
+    return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
   function render(d) {
     lastData = d;
     const sum = d.summary || {};
-    const pins = d.pins || {};
-    const pinList = Object.entries(pins).map(([m, p]) => `${m}→${p.recipe || ''}${p.node_id ? '@' + p.node_id : ''}`);
-
-    document.getElementById('metaLine').textContent =
-      `uptime ${fmtDur(d.uptime_s)} · updated ${fmtTime(d.timestamp)}` +
-      (pinList.length ? ` · pins: ${pinList.join(', ')}` : '');
-
-    // KPIs
-    const genCount = (d.sessions || []).filter(s => s.status === 'generating').length;
-    const btCount = (d.sessions || []).filter(s => s.status === 'between_turns').length;
-    const powerStr = sum.total_power_w != null ? `${Math.round(sum.total_power_w)} W` : '—';
-    document.getElementById('kpiStrip').innerHTML = `
-      <div class="kpi">
-        <div class="kpi-label">In-Flight Streams</div>
-        <div class="kpi-val" style="color:${sum.active_requests > 0 ? 'var(--emerald)' : 'var(--text)'}">${sum.active_requests || 0}</div>
-        <div class="kpi-sub">${sum.queued_requests || 0} queued</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Active Delegates</div>
-        <div class="kpi-val" style="color:${(genCount + btCount) > 0 ? 'var(--sky)' : 'var(--text)'}">${sum.active_sessions || 0}</div>
-        <div class="kpi-sub">${genCount} generating · ${btCount} between turns</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Live Decode Speed</div>
-        <div class="kpi-val">${sum.total_decode_tps ? sum.total_decode_tps.toFixed(1) : '0.0'} <span style="font-size:13px;color:var(--muted)">t/s</span></div>
-        <div class="kpi-sub">prefill ${sum.total_prefill_tps ? Math.round(sum.total_prefill_tps) : 0} t/s</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">Fleet Nodes</div>
-        <div class="kpi-val">${sum.nodes_healthy || 0}/${sum.nodes_total || 0}</div>
-        <div class="kpi-sub">healthy agents</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">GPU Power</div>
-        <div class="kpi-val">${powerStr}</div>
-        <div class="kpi-sub">reported draw</div>
-      </div>
-    `;
-
-    // Session filter indicator
-    const fbar = document.getElementById('sessionFilterBar');
-    if (selectedSession) {
-      fbar.innerHTML = `Filtering: ${sessChip(selectedSession)} <button type="button" id="clearFilterBtn">Clear</button>`;
-      document.getElementById('clearFilterBtn').onclick = () => { selectedSession = null; render(lastData); };
-    } else {
-      fbar.innerHTML = `<span class="muted">Click any session row to filter streams &amp; completions</span>`;
+    const activeBySess = new Map();
+    for (const a of (d.active || [])) {
+      const cur = activeBySess.get(a.session_id);
+      if (!cur || a.elapsed_s > cur.elapsed_s) activeBySess.set(a.session_id, a);
     }
 
-    // Sessions table
-    const sessions = d.sessions || [];
-    if (!sessions.length) {
-      document.getElementById('sessionsBody').innerHTML = `<div class="panel-body empty">No active or recent sessions in the last 30 minutes.</div>`;
+    // Inline header metrics
+    const speedStr = sum.total_decode_tps > 0 ? `${sum.total_decode_tps.toFixed(0)} t/s` : 'idle';
+    const qPart = sum.queued_requests > 0 ? ` <span class="badge b-amber">${sum.queued_requests} queued</span>` : '';
+    document.getElementById('statPills').innerHTML = `
+      <span class="stat-item"><strong style="color:${sum.active_requests ? 'var(--green)' : 'var(--text)'}">${sum.active_requests || 0}</strong><span class="muted">streaming</span>${qPart}</span>
+      <span class="stat-item"><strong>${sum.active_sessions || 0}</strong><span class="muted">delegates</span></span>
+      <span class="stat-item"><strong style="color:${sum.total_decode_tps ? 'var(--sky)' : 'var(--muted)'}">${speedStr}</strong></span>
+      <span class="stat-item"><strong>${sum.nodes_healthy || 0}/${sum.nodes_total || 0}</strong><span class="muted">nodes</span></span>
+    `;
+
+    // Unified Delegates & Sessions table (active + between_turns by default; idle behind toggle)
+    const allSessions = d.sessions || [];
+    const idleCount = allSessions.filter(s => s.status === 'idle').length;
+    const visibleSessions = showIdle ? allSessions : allSessions.filter(s => s.status !== 'idle');
+
+    const metaParts = [];
+    if (selectedSession) {
+      metaParts.push(`filter: ${esc(selectedSession)} <button type="button" id="clearFilterBtn" style="padding:1px 7px;font-size:11px">Clear</button>`);
+    }
+    if (idleCount > 0) {
+      metaParts.push(`<button type="button" id="idleToggleBtn" style="padding:1px 7px;font-size:11px">${showIdle ? 'Hide' : 'Show'} ${idleCount} idle</button>`);
+    }
+    document.getElementById('sessionsMeta').innerHTML = metaParts.join(' ');
+    const clrBtn = document.getElementById('clearFilterBtn');
+    if (clrBtn) clrBtn.onclick = () => { selectedSession = null; render(lastData); };
+    const idleBtn = document.getElementById('idleToggleBtn');
+    if (idleBtn) idleBtn.onclick = () => { showIdle = !showIdle; render(lastData); };
+
+    if (!visibleSessions.length) {
+      document.getElementById('delegatesBody').innerHTML = `<div class="empty">All quiet — no active delegates right now.${idleCount ? ` (${idleCount} recent idle)` : ''}</div>`;
     } else {
-      document.getElementById('sessionsBody').innerHTML = `
+      document.getElementById('delegatesBody').innerHTML = `
         <table>
           <thead>
             <tr>
-              <th>Session</th><th>State</th><th>Client</th><th>Model → Placement</th>
-              <th>Turns</th><th>Context</th><th>Cache Hit</th><th>Out Tok</th><th>Last Speed</th><th>Seen</th>
+              <th>Session</th><th>State</th><th>Placement</th><th>Context</th><th>Speed</th>
             </tr>
           </thead>
           <tbody>
-            ${sessions.map(s => `
-              <tr class="clickable ${selectedSession === s.session_id ? 'selected' : ''}" data-sid="${esc(s.session_id)}">
-                <td>${sessChip(s.session_id)}</td>
-                <td>${statusBadge(s.status)}</td>
-                <td class="mono">${esc(s.api_key || '—')} ${prioBadge(s.priority)}</td>
-                <td class="mono">${esc(s.model)} <span class="muted">→</span> ${esc(s.last_node)}/${esc(s.last_recipe)}</td>
-                <td class="mono">${s.turns}${s.active_turns ? ` <span style="color:var(--emerald)">(+${s.active_turns})</span>` : ''}</td>
-                <td class="mono">${fmtTok(s.last_prompt_tokens)}</td>
-                <td><div class="bar-wrap">${barHTML(s.cache_hit_pct, 'green')}<span class="mono">${Math.round(s.cache_hit_pct)}%</span></div></td>
-                <td class="mono">${fmtTok(s.total_output_tokens)}</td>
-                <td class="mono">${s.last_decode_tps ? s.last_decode_tps.toFixed(1) + ' t/s' : '—'}</td>
-                <td class="mono muted">${s.status === 'generating' ? 'active' : fmtAgo(s.last_seen_s)}</td>
-              </tr>
-            `).join('')}
+            ${visibleSessions.map(s => {
+              const live = activeBySess.get(s.session_id);
+              let stHTML;
+              if (s.status === 'generating') {
+                const el = live ? ` ${fmtDur(live.elapsed_s)}` : '';
+                stHTML = `<span class="badge b-green">● Generating${el}</span>`;
+              } else if (s.status === 'between_turns') {
+                stHTML = `<span class="badge b-amber">◐ Tooling</span> <span class="mono muted">${fmtAgo(s.last_seen_s)}</span>`;
+              } else {
+                stHTML = `<span class="badge b-muted">Idle</span> <span class="mono muted">${fmtAgo(s.last_seen_s)}</span>`;
+              }
+              const ctx = live ? live.prompt_tokens : s.last_prompt_tokens;
+              const cachePct = live && live.prompt_tokens > 0
+                ? Math.round((live.cached_tokens / live.prompt_tokens) * 100)
+                : Math.round(s.cache_hit_pct || 0);
+              const turnsLabel = s.turns ? `${s.turns}t` : '1t';
+              const spd = s.last_decode_tps ? `${s.last_decode_tps.toFixed(0)} t/s` : '—';
+              return `
+                <tr class="clickable ${selectedSession === s.session_id ? 'selected' : ''}" data-sid="${esc(s.session_id)}">
+                  <td>${sessChip(s.session_id)}<span class="client-tag">${esc(s.api_key || '')}</span></td>
+                  <td>${stHTML}</td>
+                  <td class="mono">${esc(s.last_node)}<span class="muted">/</span>${esc(s.last_recipe)}</td>
+                  <td class="mono">${fmtTok(ctx)} <span class="muted">· ${cachePct}% cache · ${turnsLabel}</span></td>
+                  <td class="mono">${spd}</td>
+                </tr>
+              `;
+            }).join('')}
           </tbody>
         </table>
       `;
-      document.querySelectorAll('#sessionsBody tr[data-sid]').forEach(tr => {
+      document.querySelectorAll('#delegatesBody tr[data-sid]').forEach(tr => {
         tr.onclick = () => {
           const sid = tr.getAttribute('data-sid');
           selectedSession = (selectedSession === sid) ? null : sid;
+          if (selectedSession) document.getElementById('recentDrawer').open = true;
           render(lastData);
         };
       });
     }
 
-    // Active + queued streams
-    const active = (d.active || []).filter(r => !selectedSession || r.session_id === selectedSession);
-    const queued = (d.queued || []).filter(r => !selectedSession || r.session_id === selectedSession);
-    document.getElementById('streamsCount').textContent = `${active.length} active · ${queued.length} queued`;
-    if (!active.length && !queued.length) {
-      document.getElementById('streamsBody').innerHTML = `<div class="panel-body empty">No in-flight or queued requests${selectedSession ? ' for ' + esc(selectedSession) : ''}.</div>`;
-    } else {
-      document.getElementById('streamsBody').innerHTML = `
-        <table>
-          <thead>
-            <tr>
-              <th>State</th><th>Session</th><th>Client</th><th>Model → Target</th>
-              <th>Prompt (Cached)</th><th>Elapsed</th><th>Routing Decision</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${active.map(r => `
-              <tr>
-                <td><span class="badge b-green">STREAMING</span></td>
-                <td>${sessChip(r.session_id)}</td>
-                <td class="mono">${esc(r.api_key || '—')} ${prioBadge(r.priority)}</td>
-                <td class="mono">${esc(r.model)} <span class="muted">→</span> ${esc(r.node)}/${esc(r.recipe)}</td>
-                <td class="mono">${fmtTok(r.prompt_tokens)} <span class="muted">(${fmtTok(r.cached_tokens)} cached)</span></td>
-                <td class="mono">${fmtDur(r.elapsed_s)}</td>
-                <td class="reason-cell">${esc(r.reason || '—')}</td>
-              </tr>
-            `).join('')}
-            ${queued.map(q => `
-              <tr>
-                <td><span class="badge b-amber">QUEUED</span></td>
-                <td>${sessChip(q.session_id)}</td>
-                <td class="mono">${esc(q.api_key || '—')} ${prioBadge(q.priority)}</td>
-                <td class="mono">${esc(q.model)} <span class="muted">→ waiting for slot/start</span></td>
-                <td class="mono">${fmtTok(q.prompt_tokens)}</td>
-                <td class="mono">${fmtDur(q.wait_s)}</td>
-                <td class="reason-cell">Waiting in priority queue</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      `;
-    }
+    // Queued banner (only when non-empty)
+    const queued = d.queued || [];
+    document.getElementById('queueBar').innerHTML = queued.length
+      ? `<div class="queue-bar">Queued (${queued.length}): ${queued.map(q => `${esc(q.session_id)} (${esc(q.model)}, ${fmtDur(q.wait_s)})`).join(' · ')}</div>`
+      : '';
 
-    // Nodes grid
+    // Compact Node Cards (running LLM models + GPU summary + leases only)
     const nodes = d.nodes || [];
     document.getElementById('nodesGrid').innerHTML = nodes.map(n => {
-      const host = n.host || {};
-      const ramTotal = host.ram_total_gb || 0;
-      const ramAvail = host.ram_avail_gb || 0;
-      const ramUsed = Math.max(0, ramTotal - ramAvail);
-      const ramPct = ramTotal > 0 ? (ramUsed / ramTotal) * 100 : 0;
+      const dotCls = n.health === 'healthy' ? '' : (n.health === 'draining' || n.health === 'suspect' ? 'warn' : 'off');
+      const gpus = n.gpus || [];
+      const foreignBusy = gpus.some(g => g.foreign_busy);
+      const hasTelemetry = gpus.some(g => (g.vram_used_gb || 0) > 0.2 || (g.util_pct || 0) > 0 || (g.temp_c || 0) > 0 || (g.power_w || 0) > 0);
 
-      const warmSet = new Set((n.instances || []).map(i => i.recipe));
-      const startSet = new Set(n.pending_starts || []);
-      const leasedGPUs = new Map();
-      for (const l of (n.leases || [])) {
-        for (const pci of (l.allocated_gpus || [])) leasedGPUs.set(pci, l.purpose || l.owner || 'leased');
+      let hwSummary = '';
+      if (gpus.length) {
+        const name0 = gpus[0].name || gpus[0].backend || 'GPU';
+        const vTotal = Math.round(gpus[0].vram_total_gb || 0);
+        if (hasTelemetry) {
+          const vUsed = gpus.reduce((a, g) => a + (g.vram_used_gb || 0), 0);
+          const vAll = gpus.reduce((a, g) => a + (g.vram_total_gb || 0), 0);
+          const maxTemp = Math.max(...gpus.map(g => g.temp_c || 0));
+          const sumW = gpus.reduce((a, g) => a + (g.power_w || 0), 0);
+          hwSummary = `${gpus.length}× ${esc(name0)} · VRAM ${vUsed.toFixed(1)}/${vAll.toFixed(0)}G` +
+            (maxTemp > 0 ? ` · ${Math.round(maxTemp)}°C` : '') +
+            (sumW > 0 ? ` · ${Math.round(sumW)}W` : '');
+        } else {
+          const suffix = (vTotal && !/\b\d+\s*GB\b/i.test(name0)) ? ' ' + vTotal + 'GB' : '';
+          hwSummary = `${gpus.length}× ${esc(name0)}${suffix}`;
+        }
       }
-
-      const gpuHTML = (n.gpus || []).map(g => {
-        const vPct = g.vram_total_gb > 0 ? (g.vram_used_gb / g.vram_total_gb) * 100 : 0;
-        const vCls = vPct > 88 ? 'amber' : (vPct > 5 ? 'green' : '');
-        const tags = [];
-        if (leasedGPUs.has(g.pci_addr)) tags.push(`<span class="badge b-rose">LEASED: ${esc(leasedGPUs.get(g.pci_addr))}</span>`);
-        if (g.foreign_busy) tags.push(`<span class="badge b-rose">FOREIGN-BUSY</span>`);
-        return `
-          <div class="gpu-row">
-            <div class="gpu-meta">
-              <span class="muted">${esc(g.pci_addr)}</span>
-              <strong>${esc(g.name || g.backend)}</strong>
-              ${tags.join(' ')}
-            </div>
-            <div class="gpu-stats">
-              <div class="bar-wrap" style="min-width:130px">
-                ${barHTML(vPct, vCls)}
-                <span>${(g.vram_used_gb || 0).toFixed(1)}/${(g.vram_total_gb || 0).toFixed(0)}G</span>
-              </div>
-              <span class="muted">${Math.round(g.util_pct || 0)}%</span>
-              <span class="muted">${g.temp_c ? Math.round(g.temp_c) + '°C' : '—'}</span>
-              <span class="muted">${g.power_w ? Math.round(g.power_w) + 'W' : '—'}</span>
-            </div>
-          </div>
-        `;
-      }).join('');
+      const busyTag = foreignBusy ? '<span class="badge b-rose">FOREIGN-BUSY</span>' : '';
 
       const leaseHTML = (n.leases || []).map(l => `
-        <div class="lease-box">
-          LEASE ${esc(l.id)} · ${esc(l.purpose || l.owner)} · GPUs: ${esc((l.allocated_gpus || []).join(', '))}
-          ${l.expires_at ? ` · expires ${fmtTime(l.expires_at)}` : ''}
-        </div>
+        <div class="lease-box">LEASED: ${esc(l.purpose || l.owner)} (${(l.allocated_gpus || []).length} GPU${(l.allocated_gpus || []).length === 1 ? '' : 's'})</div>
       `).join('');
 
-      const insts = n.instances || [];
-      const instHTML = insts.length ? `
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>Recipe</th><th>Model</th><th>Slots</th><th>Decode</th><th>Prefill</th><th>Cache</th></tr>
-            </thead>
-            <tbody>
-              ${insts.map(inst => {
-                const total = Math.max(1, inst.slots_total || 1);
-                const used = Math.min(total, inst.in_flight || 0);
-                let pips = '';
-                for (let k = 0; k < total; k++) pips += `<span class="pip ${k < used ? 'used' : ''}"></span>`;
-                const stBadge = inst.quarantined
-                  ? '<span class="badge b-rose">QUARANTINED</span>'
-                  : (inst.status === 'ready' ? '' : `<span class="badge b-amber">${esc(inst.status)}</span>`);
-                return `
-                  <tr>
-                    <td class="mono"><strong>${esc(inst.recipe)}</strong> ${stBadge}</td>
-                    <td class="mono muted">${esc(inst.model || inst.service || '—')}</td>
-                    <td class="mono"><span class="pips">${pips}</span>${inst.in_flight}/${inst.slots_total}</td>
-                    <td class="mono">${(inst.decode_tps || 0).toFixed(1)} t/s</td>
-                    <td class="mono muted">${Math.round(inst.prefill_tps || 0)} t/s</td>
-                    <td class="mono muted">${inst.cached_sessions || 0}</td>
-                  </tr>
-                `;
-              }).join('')}
-            </tbody>
-          </table>
+      const llmInsts = (n.instances || []).filter(i => i.model);
+      const starting = n.pending_starts || [];
+      const instHTML = (llmInsts.length || starting.length) ? `
+        <div class="inst-list">
+          ${llmInsts.map(inst => {
+            const total = Math.max(1, inst.slots_total || 1);
+            const used = Math.min(total, inst.in_flight || 0);
+            let pips = '';
+            for (let k = 0; k < total; k++) pips += `<span class="pip ${k < used ? 'used' : ''}"></span>`;
+            const st = inst.quarantined ? ' <span class="badge b-rose">quarantined</span>' : '';
+            return `
+              <div class="inst-row">
+                <span class="mono"><strong>${esc(inst.recipe)}</strong>${st}</span>
+                <span class="mono">
+                  <span class="pips">${pips}</span>${inst.in_flight}/${inst.slots_total}
+                  <span class="muted"> · ${(inst.decode_tps || 0).toFixed(0)} t/s</span>
+                </span>
+              </div>
+            `;
+          }).join('')}
+          ${starting.map(r => `<div class="inst-row"><span class="mono"><strong>${esc(r)}</strong></span><span class="badge b-amber">starting…</span></div>`).join('')}
         </div>
-      ` : `<div class="empty">No running instances (cold recipes start on demand).</div>`;
-
-      const recipesHTML = (n.available_recipes || []).map(r => {
-        const cls = warmSet.has(r) ? 'warm' : (startSet.has(r) ? 'starting' : '');
-        const suffix = startSet.has(r) ? ' (starting…)' : '';
-        return `<span class="recipe-pill ${cls}">${esc(r + suffix)}</span>`;
-      }).join('');
+      ` : `<div class="muted" style="font-size:12px">Idle (loads on demand)</div>`;
 
       return `
         <div class="node-card">
-          <div class="node-head">
-            <span class="node-name">${esc(n.id)}</span>
-            <div>${healthBadge(n.health)}</div>
+          <div class="node-top">
+            <span class="node-name"><span class="health-dot ${dotCls}"></span>${esc(n.id)}</span>
+            ${busyTag}
           </div>
-          <div class="node-body">
-            <div class="ram-row">
-              <span class="muted">Host RAM <span class="mono">${ramAvail.toFixed(1)} / ${ramTotal.toFixed(1)} GB avail</span></span>
-              <div class="bar-wrap" style="min-width:140px">
-                ${barHTML(ramPct, ramPct > 85 ? 'amber' : '')}
-                <span class="mono muted">load ${(host.load_1m || 0).toFixed(2)}</span>
-              </div>
-            </div>
-            <div class="gpu-list">${gpuHTML}</div>
-            ${leaseHTML}
-            ${instHTML}
-            <div class="recipes-strip">
-              <span class="muted" style="font-size:11px;margin-right:3px">Recipes:</span>
-              ${recipesHTML}
-            </div>
-          </div>
+          <div class="hw-line">${hwSummary}</div>
+          ${leaseHTML}
+          ${instHTML}
         </div>
       `;
     }).join('');
 
-    // Recent completions
+    // Collapsible Drawer 1: Recent Turns
     const recent = (d.recent || []).filter(r => !selectedSession || r.session_id === selectedSession);
-    document.getElementById('recentCount').textContent = `${recent.length} turns`;
+    document.getElementById('recentSummary').textContent = `${recent.length}${selectedSession ? ' (filtered)' : ''}`;
     if (!recent.length) {
-      document.getElementById('recentBody').innerHTML = `<div class="panel-body empty">No completed turns recorded yet since coordinator start.</div>`;
+      document.getElementById('recentBody').innerHTML = `<div class="empty">No completed turns recorded yet.</div>`;
     } else {
       document.getElementById('recentBody').innerHTML = `
         <table>
           <thead>
             <tr>
-              <th>Time</th><th>Session</th><th>Model → Placement</th>
-              <th>Prompt / Cached</th><th>Out</th><th>Dur</th><th>Decode</th><th>Status</th><th>Reason</th>
+              <th>Time</th><th>Session</th><th>Placement</th><th>Prompt (Cache)</th><th>Out</th><th>Dur</th><th>Decode</th><th>Reason</th>
             </tr>
           </thead>
           <tbody>
             ${recent.map(r => {
-              const cachePct = r.prompt_tokens > 0 ? Math.round((r.cached_tokens / r.prompt_tokens) * 100) : 0;
+              const cp = r.prompt_tokens > 0 ? Math.round((r.cached_tokens / r.prompt_tokens) * 100) : 0;
+              const failTag = r.failed ? ' <span class="badge b-rose">FAIL</span>' : '';
               return `
                 <tr>
                   <td class="mono muted">${fmtTime(r.completed_at)}</td>
                   <td>${sessChip(r.session_id)}</td>
-                  <td class="mono">${esc(r.model)} <span class="muted">→</span> ${esc(r.node)}/${esc(r.recipe)}</td>
-                  <td class="mono">${fmtTok(r.prompt_tokens)} <span class="muted">(${cachePct}%)</span></td>
+                  <td class="mono">${esc(r.node)}/${esc(r.recipe)}${failTag}</td>
+                  <td class="mono">${fmtTok(r.prompt_tokens)} <span class="muted">(${cp}%)</span></td>
                   <td class="mono">${fmtTok(r.output_tokens)}</td>
                   <td class="mono">${fmtDur(r.duration_s)}</td>
-                  <td class="mono">${r.decode_tps ? r.decode_tps.toFixed(1) + ' t/s' : '—'}</td>
-                  <td>${r.failed ? '<span class="badge b-rose">FAIL</span>' : '<span class="badge b-green">OK</span>'}</td>
+                  <td class="mono">${r.decode_tps ? r.decode_tps.toFixed(0) + ' t/s' : '—'}</td>
                   <td class="reason-cell">${esc(r.reason || '—')}</td>
                 </tr>
               `;
@@ -821,6 +625,37 @@
         </table>
       `;
     }
+
+    // Collapsible Drawer 2: Fleet Hardware, RAM, Services & Cold Recipes
+    const pins = d.pins || {};
+    const pinEntries = Object.entries(pins);
+    document.getElementById('detailsSummary').textContent = `uptime ${fmtDur(d.uptime_s)} · ${fmtTime(d.timestamp)}`;
+    document.getElementById('detailsBody').innerHTML = `
+      <div style="padding:12px 14px;display:flex;flex-direction:column;gap:12px">
+        ${pinEntries.length ? `<div class="mono" style="font-size:12px">Pins: ${pinEntries.map(([m, p]) => `${esc(m)}→${esc(p.recipe || '')}${p.node_id ? '@' + esc(p.node_id) : ''}`).join(', ')}</div>` : ''}
+        ${nodes.map(n => {
+          const h = n.host || {};
+          const ramUsed = Math.max(0, (h.ram_total_gb || 0) - (h.ram_avail_gb || 0));
+          const ramPct = h.ram_total_gb > 0 ? (ramUsed / h.ram_total_gb) * 100 : 0;
+          const warm = new Set((n.instances || []).map(i => i.recipe));
+          const gLines = (n.gpus || []).map(g => {
+            const vp = g.vram_total_gb > 0 ? (g.vram_used_gb / g.vram_total_gb) * 100 : 0;
+            return `<div class="mono" style="font-size:11.5px;margin-top:4px">${esc(g.pci_addr)} · ${esc(g.name || g.backend)} · <span class="bar"><span class="bar-fill ${vp > 85 ? 'amber' : 'green'}" style="width:${vp.toFixed(0)}%"></span></span>${(g.vram_used_gb || 0).toFixed(1)}/${(g.vram_total_gb || 0).toFixed(0)}G · ${Math.round(g.util_pct || 0)}% · ${g.temp_c ? Math.round(g.temp_c) + '°C' : '—'} · ${g.power_w ? Math.round(g.power_w) + 'W' : '—'}</div>`;
+          }).join('');
+          const recipes = (n.available_recipes || []).map(r => `<span class="recipe-pill ${warm.has(r) ? 'warm' : ''}">${esc(r)}</span>`).join('');
+          return `
+            <div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:var(--surface-2)">
+              <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:6px">
+                <strong class="mono">${esc(n.id)}</strong>
+                <span class="mono muted" style="font-size:11.5px">RAM ${(h.ram_avail_gb || 0).toFixed(1)}/${(h.ram_total_gb || 0).toFixed(1)} GB avail (${ramPct.toFixed(0)}% used) · load ${(h.load_1m || 0).toFixed(2)}</span>
+              </div>
+              ${gLines}
+              <div style="margin-top:8px">${recipes}</div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
   }
 
   async function poll() {
@@ -832,11 +667,11 @@
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
       pill.classList.remove('err', 'paused');
-      txt.textContent = 'LIVE 1.5s';
+      txt.textContent = 'LIVE';
       render(data);
     } catch (e) {
       pill.classList.add('err');
-      txt.textContent = 'RECONNECTING';
+      txt.textContent = 'OFFLINE';
     }
   }
 
@@ -851,22 +686,17 @@
       btn.textContent = 'Resume';
     } else {
       pill.classList.remove('paused');
-      txt.textContent = 'LIVE 1.5s';
+      txt.textContent = 'LIVE';
       btn.textContent = 'Pause';
       poll();
     }
-  };
-  document.getElementById('refreshBtn').onclick = () => {
-    const wasPaused = paused;
-    paused = false;
-    poll().finally(() => { paused = wasPaused; });
   };
 
   if (window.__TARMAC_MOCK__) {
     render(window.__TARMAC_MOCK__);
   } else {
     poll();
-    timer = setInterval(poll, 1500);
+    setInterval(poll, 1500);
   }
 })();
 </script>
