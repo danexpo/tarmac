@@ -9,21 +9,21 @@ import (
 
 func TestStickyHysteresisPreventsPingPong(t *testing.T) {
 	now := time.Date(2026, 12, 4, 21, 10, 0, 0, time.UTC)
-	st := makeDanFleet(now)
+	st := makeTestFleet(now)
 
 	// Both PC FNFL and V100 FNFL are warm for qwen4. Session is sticky on PC FNFL with 10K warm cache.
-	st.Nodes["5900xoma"].Instances["inst_pc"] = &types.InstanceState{
-		ID: "inst_pc", NodeID: "5900xoma", Recipe: "qwen4-pc-fnfl", Model: "qwen4",
+	st.Nodes["node-rocm"].Instances["inst_pc"] = &types.InstanceState{
+		ID: "inst_pc", NodeID: "node-rocm", Recipe: "qwen4-pc-fnfl", Model: "qwen4",
 		Status: types.InstanceReady, AllocatedGPUs: []string{"0000:0f:00.0", "0000:0c:00.0"},
 		SlotsTotal: 2, LastUsed: now,
 		SessionLRU: []types.SessionCacheEntry{{SessionKey: "sess_hyst", CachedTokens: 10000, LastUsed: now}},
 	}
-	st.Nodes["svr6800k"].Instances["inst_v100"] = &types.InstanceState{
-		ID: "inst_v100", NodeID: "svr6800k", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
+	st.Nodes["node-cuda"].Instances["inst_v100"] = &types.InstanceState{
+		ID: "inst_v100", NodeID: "node-cuda", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
 		Status: types.InstanceReady, AllocatedGPUs: []string{"0000:01:00.0", "0000:02:00.0"},
 		SlotsTotal: 4, LastUsed: now,
 	}
-	st.Sticky["sess_hyst"] = StickyBinding{NodeID: "5900xoma", InstanceID: "inst_pc", Recipe: "qwen4-pc-fnfl", LastUsed: now}
+	st.Sticky["sess_hyst"] = StickyBinding{NodeID: "node-rocm", InstanceID: "inst_pc", Recipe: "qwen4-pc-fnfl", LastUsed: now}
 
 	// Small turn (10.5K prompt, 400 out): V100 quality bonus might edge out PC by ~2-3s,
 	// which is <5s hysteresis floor -> MUST stay on sticky PC!
@@ -43,8 +43,8 @@ func TestPooledKVHeadroomMarksInstanceBusy(t *testing.T) {
 	st.Models["swift"] = types.ModelSpec{
 		ID: "swift", Guaranteed: types.Envelope{Context: 98304}, QualityOrder: []string{"swift-pc"},
 	}
-	st.Nodes["5900xoma"] = &types.NodeState{
-		ID: "5900xoma", Health: types.NodeHealthy, LastHeartbeat: now,
+	st.Nodes["node-rocm"] = &types.NodeState{
+		ID: "node-rocm", Health: types.NodeHealthy, LastHeartbeat: now,
 		AvailableRecipes: map[string]types.RecipeSpec{
 			"swift-pc": {
 				Name: "swift-pc", Model: "swift",
@@ -54,7 +54,7 @@ func TestPooledKVHeadroomMarksInstanceBusy(t *testing.T) {
 		},
 		Instances: map[string]*types.InstanceState{
 			"inst_swift": {
-				ID: "inst_swift", NodeID: "5900xoma", Recipe: "swift-pc", Model: "swift",
+				ID: "inst_swift", NodeID: "node-rocm", Recipe: "swift-pc", Model: "swift",
 				Status: types.InstanceReady, SlotsTotal: 4,
 				InFlight: 2, InFlightCtxTokens: 80000, // 80K of 98K pool already in-flight!
 				InFlightEstRemainingS: []float64{5.0, 9.0},
@@ -75,11 +75,11 @@ func TestPooledKVHeadroomMarksInstanceBusy(t *testing.T) {
 
 func TestForeignBusyGPUSkippedAndMaxWaitFailFast(t *testing.T) {
 	now := time.Date(2026, 12, 4, 21, 30, 0, 0, time.UTC)
-	st := makeDanFleet(now)
-	delete(st.Nodes, "svr6800k")
+	st := makeTestFleet(now)
+	delete(st.Nodes, "node-cuda")
 
 	// Mark GPU0 foreign_busy (e.g. user launched a game or standalone bench).
-	st.Nodes["5900xoma"].GPUs[0].ForeignBusy = true
+	st.Nodes["node-rocm"].GPUs[0].ForeignBusy = true
 
 	// Single-GPU 9B model MUST skip foreign_busy GPU0 and pick GPU1!
 	p1 := Decide(st, types.Request{
@@ -91,8 +91,8 @@ func TestForeignBusyGPUSkippedAndMaxWaitFailFast(t *testing.T) {
 	}
 
 	// Lease remaining card with 120s remaining; request with MaxWait=10s MUST fail fast with 503!
-	st.Nodes["5900xoma"].Leases["l1"] = &types.LeaseState{
-		ID: "l1", NodeID: "5900xoma", Purpose: "eval", Active: true,
+	st.Nodes["node-rocm"].Leases["l1"] = &types.LeaseState{
+		ID: "l1", NodeID: "node-rocm", Purpose: "eval", Active: true,
 		AllocatedGPUs: []string{"0000:0c:00.0"}, EstRemaining: 120 * time.Second,
 	}
 	p2 := Decide(st, types.Request{
@@ -106,9 +106,9 @@ func TestForeignBusyGPUSkippedAndMaxWaitFailFast(t *testing.T) {
 
 func TestExplainRingAndConcurrencyBucketedEWMA(t *testing.T) {
 	now := time.Date(2026, 12, 4, 21, 40, 0, 0, time.UTC)
-	st := makeDanFleet(now)
-	st.Nodes["svr6800k"].Instances["inst_v100"] = &types.InstanceState{
-		ID: "inst_v100", NodeID: "svr6800k", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
+	st := makeTestFleet(now)
+	st.Nodes["node-cuda"].Instances["inst_v100"] = &types.InstanceState{
+		ID: "inst_v100", NodeID: "node-cuda", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
 		Status: types.InstanceReady, AllocatedGPUs: []string{"0000:01:00.0", "0000:02:00.0"},
 		SlotsTotal: 4, InteractiveReservedSlots: 1, LastUsed: now,
 	}
@@ -130,7 +130,7 @@ func TestExplainRingAndConcurrencyBucketedEWMA(t *testing.T) {
 		ActualPromptTokens: 5000, ReusedTokens: 0, ActualOutputTokens: 1000,
 		PrefillMS: 1000, DecodeMS: 3333, // ~5000 t/s prefill, ~300 t/s decode
 	})
-	inst := st.Nodes["svr6800k"].Instances["inst_v100"]
+	inst := st.Nodes["node-cuda"].Instances["inst_v100"]
 	if inst.Rates.DecodeTPS[1] < 250 || inst.Rates.PrefillTPS[1] < 4000 {
 		t.Fatalf("Expected bucket-1 EWMA updated, got %+v", inst.Rates)
 	}

@@ -9,8 +9,8 @@ import (
 	"github.com/danexpo/tarmac/internal/types"
 )
 
-// makeDanFleet builds a realistic FleetState mirroring 5900xOMA (2x RX 6900 XT) + svr6800k (2x Tesla V100 32GB).
-func makeDanFleet(now time.Time) *FleetState {
+// makeTestFleet builds a realistic FleetState mirroring node-rocm (2x RX 6900 XT) + node-cuda (2x Tesla V100 32GB).
+func makeTestFleet(now time.Time) *FleetState {
 	st := NewFleetState(now)
 
 	st.Models["qwen4"] = types.ModelSpec{
@@ -62,9 +62,9 @@ func makeDanFleet(now time.Time) *FleetState {
 		QualityOrder: []string{"helper-9b-pc"},
 	}
 
-	// Node 1: 5900xOMA (2x RX 6900 XT, 128 GB RAM)
+	// Node 1: node-rocm (2x RX 6900 XT, 128 GB RAM)
 	pc := &types.NodeState{
-		ID:            "5900xoma",
+		ID:            "node-rocm",
 		Health:        types.NodeHealthy,
 		DataAddr:      "http://127.0.0.1:8190",
 		LastHeartbeat: now,
@@ -140,11 +140,11 @@ func makeDanFleet(now time.Time) *FleetState {
 		PendingReservations: make(map[string]*types.Reservation),
 	}
 
-	// Node 2: svr6800k (2x Tesla V100 32GB, 128 GB RAM)
+	// Node 2: node-cuda (2x Tesla V100 32GB, 128 GB RAM)
 	box := &types.NodeState{
-		ID:            "svr6800k",
+		ID:            "node-cuda",
 		Health:        types.NodeHealthy,
-		DataAddr:      "http://192.168.1.104:8190",
+		DataAddr:      "http://10.0.0.10:8190",
 		LastHeartbeat: now,
 		Host: types.HostState{
 			RAMTotalGB:    128,
@@ -193,13 +193,13 @@ func makeDanFleet(now time.Time) *FleetState {
 // Scenario 1: qwen4 during clipd lease on V100 -> spills to PC FNFL HIP, then speculatively warms V100 once clipd ends, then migrates.
 func TestScenario1_Qwen4ClipdSpilloverAndSpeculativeWarmup(t *testing.T) {
 	now := time.Date(2026, 12, 4, 20, 0, 0, 0, time.UTC)
-	st := makeDanFleet(now)
+	st := makeTestFleet(now)
 	eng := NewEngine(st, DefaultPolicy())
 
-	// clipd holds both V100s on svr6800k.
+	// clipd holds both V100s on node-cuda.
 	_, _, err := eng.AcquireLease(&types.LeaseState{
 		ID:            "lease_clipd",
-		NodeID:        "svr6800k",
+		NodeID:        "node-cuda",
 		Owner:         "clipd",
 		Purpose:       "video-clip",
 		AllocatedGPUs: []string{"0000:01:00.0", "0000:02:00.0"},
@@ -220,14 +220,14 @@ func TestScenario1_Qwen4ClipdSpilloverAndSpeculativeWarmup(t *testing.T) {
 		EstPromptTokens: 18000,
 	}
 	p1 := eng.Submit(turn1)
-	if p1.Action != types.ActionStartAndRoute || p1.TargetNodeID != "5900xoma" || p1.TargetRecipe != "qwen4-pc-fnfl" {
-		t.Fatalf("Turn 1 expected start_and_route on 5900xoma/qwen4-pc-fnfl, got %s %s/%s (%s)",
+	if p1.Action != types.ActionStartAndRoute || p1.TargetNodeID != "node-rocm" || p1.TargetRecipe != "qwen4-pc-fnfl" {
+		t.Fatalf("Turn 1 expected start_and_route on node-rocm/qwen4-pc-fnfl, got %s %s/%s (%s)",
 			p1.Action, p1.TargetNodeID, p1.TargetRecipe, p1.Explain.Reason)
 	}
 
 	// PC finishes loading qwen4-pc-fnfl -> queued Turn 1 dispatches immediately.
 	eng.SetNow(now.Add(8 * time.Second))
-	dispatched := eng.MarkInstanceReady("5900xoma", &types.InstanceState{
+	dispatched := eng.MarkInstanceReady("node-rocm", &types.InstanceState{
 		ID:             "inst_pc_fnfl",
 		Recipe:         "qwen4-pc-fnfl",
 		Model:          "qwen4",
@@ -250,7 +250,7 @@ func TestScenario1_Qwen4ClipdSpilloverAndSpeculativeWarmup(t *testing.T) {
 
 	// clipd finishes and releases the V100 lease!
 	eng.SetNow(now.Add(40 * time.Second))
-	eng.ReleaseLease("svr6800k", "lease_clipd")
+	eng.ReleaseLease("node-cuda", "lease_clipd")
 
 	// Turn 2 (20K tokens): warm on PC FNFL, V100 is cold & FREE -> serve immediately on PC AND fire speculative warmup on V100!
 	turn2 := types.Request{
@@ -266,14 +266,14 @@ func TestScenario1_Qwen4ClipdSpilloverAndSpeculativeWarmup(t *testing.T) {
 	if p2.Action != types.ActionRoute || p2.TargetInstanceID != "inst_pc_fnfl" {
 		t.Fatalf("Turn 2 expected immediate warm route on inst_pc_fnfl, got %s %s/%s", p2.Action, p2.TargetNodeID, p2.TargetRecipe)
 	}
-	if p2.SpeculativeWarmup == nil || p2.SpeculativeWarmup.NodeID != "svr6800k" || p2.SpeculativeWarmup.Recipe != "qwen4-v100-fnfl" {
-		t.Fatalf("Turn 2 expected speculative warmup of svr6800k/qwen4-v100-fnfl, got %+v", p2.SpeculativeWarmup)
+	if p2.SpeculativeWarmup == nil || p2.SpeculativeWarmup.NodeID != "node-cuda" || p2.SpeculativeWarmup.Recipe != "qwen4-v100-fnfl" {
+		t.Fatalf("Turn 2 expected speculative warmup of node-cuda/qwen4-v100-fnfl, got %+v", p2.SpeculativeWarmup)
 	}
 	eng.Complete("req_t2", CompletionObs{ActualPromptTokens: 20000, ReusedTokens: 18600, ActualOutputTokens: 600, PrefillMS: 800, DecodeMS: 3000})
 
 	// V100 warmup completes!
 	eng.SetNow(now.Add(60 * time.Second))
-	eng.MarkInstanceReady("svr6800k", &types.InstanceState{
+	eng.MarkInstanceReady("node-cuda", &types.InstanceState{
 		ID:                       "inst_v100_fnfl",
 		Recipe:                   "qwen4-v100-fnfl",
 		Model:                    "qwen4",
@@ -294,8 +294,8 @@ func TestScenario1_Qwen4ClipdSpilloverAndSpeculativeWarmup(t *testing.T) {
 		EstPromptTokens: 45000,
 	}
 	p3 := eng.Submit(turn3)
-	if p3.Action != types.ActionRoute || p3.TargetNodeID != "svr6800k" || p3.TargetRecipe != "qwen4-v100-fnfl" {
-		t.Fatalf("Turn 3 expected seamless migration to warm svr6800k/qwen4-v100-fnfl, got %s %s/%s (%s)",
+	if p3.Action != types.ActionRoute || p3.TargetNodeID != "node-cuda" || p3.TargetRecipe != "qwen4-v100-fnfl" {
+		t.Fatalf("Turn 3 expected seamless migration to warm node-cuda/qwen4-v100-fnfl, got %s %s/%s (%s)",
 			p3.Action, p3.TargetNodeID, p3.TargetRecipe, p3.Explain.Reason)
 	}
 }
@@ -303,12 +303,12 @@ func TestScenario1_Qwen4ClipdSpilloverAndSpeculativeWarmup(t *testing.T) {
 // Scenario 2: 120K-token warm session stays queued for busy warm box (6s wait) rather than paying 133s+ re-read elsewhere.
 func TestScenario2_DeepContextStaysOnBusyWarmBoxOverFullReread(t *testing.T) {
 	now := time.Date(2026, 12, 4, 20, 10, 0, 0, time.UTC)
-	st := makeDanFleet(now)
+	st := makeTestFleet(now)
 
 	// Both PC and V100 have warm DeepSeek instances (say via xs-agents); PC has 120K cache for sess_deep and 1 turn with 6s left.
-	st.Nodes["5900xoma"].Instances["inst_pc_xs"] = &types.InstanceState{
+	st.Nodes["node-rocm"].Instances["inst_pc_xs"] = &types.InstanceState{
 		ID:                    "inst_pc_xs",
-		NodeID:                "5900xoma",
+		NodeID:                "node-rocm",
 		Recipe:                "deepseek-pc-xs",
 		Model:                 "deepseek-v4.1-flash-1017",
 		Status:                types.InstanceReady,
@@ -322,9 +322,9 @@ func TestScenario2_DeepContextStaysOnBusyWarmBoxOverFullReread(t *testing.T) {
 			{SessionKey: "sess_deep", CachedTokens: 68000, LastUsed: now.Add(-10 * time.Second)},
 		},
 	}
-	st.Nodes["svr6800k"].Instances["inst_box_xs"] = &types.InstanceState{
+	st.Nodes["node-cuda"].Instances["inst_box_xs"] = &types.InstanceState{
 		ID:             "inst_box_xs",
-		NodeID:         "svr6800k",
+		NodeID:         "node-cuda",
 		Recipe:         "deepseek-v100-xs",
 		Model:          "deepseek-v4.1-flash-1017",
 		Status:         types.InstanceReady,
@@ -334,7 +334,7 @@ func TestScenario2_DeepContextStaysOnBusyWarmBoxOverFullReread(t *testing.T) {
 		InFlight:       0,
 		LastUsed:       now.Add(-5 * time.Second),
 	}
-	st.Sticky["sess_deep"] = StickyBinding{NodeID: "5900xoma", InstanceID: "inst_pc_xs", Recipe: "deepseek-pc-xs", LastUsed: now.Add(-10 * time.Second)}
+	st.Sticky["sess_deep"] = StickyBinding{NodeID: "node-rocm", InstanceID: "inst_pc_xs", Recipe: "deepseek-pc-xs", LastUsed: now.Add(-10 * time.Second)}
 
 	// Deep turn (70K prompt, fits box 80K too!): waiting 6s on PC + 2K delta beats 70K/900=78s re-read on idle box!
 	pDeep := Decide(st, types.Request{
@@ -345,8 +345,8 @@ func TestScenario2_DeepContextStaysOnBusyWarmBoxOverFullReread(t *testing.T) {
 		SessionKey:      "sess_deep",
 		EstPromptTokens: 70000,
 	}, DefaultPolicy())
-	if pDeep.Action != types.ActionQueue || pDeep.TargetNodeID != "5900xoma" {
-		t.Fatalf("Deep warm session expected ActionQueue for 5900xoma (wait 6s vs 78s re-read), got %s %s (%s)",
+	if pDeep.Action != types.ActionQueue || pDeep.TargetNodeID != "node-rocm" {
+		t.Fatalf("Deep warm session expected ActionQueue for node-rocm (wait 6s vs 78s re-read), got %s %s (%s)",
 			pDeep.Action, pDeep.TargetNodeID, pDeep.Explain.Reason)
 	}
 
@@ -359,8 +359,8 @@ func TestScenario2_DeepContextStaysOnBusyWarmBoxOverFullReread(t *testing.T) {
 		SessionKey:      "sess_fresh",
 		EstPromptTokens: 2000,
 	}, DefaultPolicy())
-	if pFresh.Action != types.ActionRoute || pFresh.TargetNodeID != "svr6800k" {
-		t.Fatalf("Fresh 2K turn expected immediate route to idle svr6800k, got %s %s (%s)",
+	if pFresh.Action != types.ActionRoute || pFresh.TargetNodeID != "node-cuda" {
+		t.Fatalf("Fresh 2K turn expected immediate route to idle node-cuda, got %s %s (%s)",
 			pFresh.Action, pFresh.TargetNodeID, pFresh.Explain.Reason)
 	}
 }
@@ -368,12 +368,12 @@ func TestScenario2_DeepContextStaysOnBusyWarmBoxOverFullReread(t *testing.T) {
 // Scenario 3: Parent agent's 400K idle XS cache on PC is protected from subagent eviction; decays cleanly after long idle.
 func TestScenario3_ParentXSProtectedFromSubagentEviction(t *testing.T) {
 	now := time.Date(2026, 12, 4, 20, 20, 0, 0, time.UTC)
-	st := makeDanFleet(now)
+	st := makeTestFleet(now)
 
 	// Parent agent's 400K XS session on PC went idle 15s ago while its subagent calls qwen4.
-	st.Nodes["5900xoma"].Instances["inst_pc_xs"] = &types.InstanceState{
+	st.Nodes["node-rocm"].Instances["inst_pc_xs"] = &types.InstanceState{
 		ID:             "inst_pc_xs",
-		NodeID:         "5900xoma",
+		NodeID:         "node-rocm",
 		Recipe:         "deepseek-pc-xs",
 		Model:          "deepseek-v4.1-flash-1017",
 		Status:         types.InstanceReady,
@@ -388,7 +388,7 @@ func TestScenario3_ParentXSProtectedFromSubagentEviction(t *testing.T) {
 	}
 
 	// Subagent asks for qwen4 (20K tokens): even though PC FNFL loads in 8s vs V100 18s,
-	// evicting the 400K XS cache costs ~800s -> must choose svr6800k and leave PC XS untouched!
+	// evicting the 400K XS cache costs ~800s -> must choose node-cuda and leave PC XS untouched!
 	plan := Decide(st, types.Request{
 		ID:              "req_sub",
 		Arrival:         now,
@@ -398,15 +398,15 @@ func TestScenario3_ParentXSProtectedFromSubagentEviction(t *testing.T) {
 		EstPromptTokens: 20000,
 	}, DefaultPolicy())
 
-	if plan.TargetNodeID != "svr6800k" || len(plan.EvictInstances) != 0 {
-		t.Fatalf("Subagent should route to free svr6800k without evicting parent 400K XS, got %s/%s evict=%v (%s)",
+	if plan.TargetNodeID != "node-cuda" || len(plan.EvictInstances) != 0 {
+		t.Fatalf("Subagent should route to free node-cuda without evicting parent 400K XS, got %s/%s evict=%v (%s)",
 			plan.TargetNodeID, plan.TargetRecipe, plan.EvictInstances, plan.Explain.Reason)
 	}
 
 	// Verify eviction cost math: 15s idle is huge (>700s); 45 min idle decays below 1s.
 	pol := DefaultPolicy()
-	freshCost := evictCostForInstance(st.Nodes["5900xoma"], st.Nodes["5900xoma"].Instances["inst_pc_xs"], now, pol)
-	staleCost := evictCostForInstance(st.Nodes["5900xoma"], st.Nodes["5900xoma"].Instances["inst_pc_xs"], now.Add(45*time.Minute), pol)
+	freshCost := evictCostForInstance(st.Nodes["node-rocm"], st.Nodes["node-rocm"].Instances["inst_pc_xs"], now, pol)
+	staleCost := evictCostForInstance(st.Nodes["node-rocm"], st.Nodes["node-rocm"].Instances["inst_pc_xs"], now.Add(45*time.Minute), pol)
 	if freshCost < 700 || staleCost > 1.0 {
 		t.Fatalf("Unexpected eviction decay curve: freshCost=%.1fs (want >700s), staleCost=%.2fs (want <1s)", freshCost, staleCost)
 	}
@@ -415,10 +415,10 @@ func TestScenario3_ParentXSProtectedFromSubagentEviction(t *testing.T) {
 // Scenario 4: 4-worker batch swarm respects InteractiveReservedSlots; interactive chat starts immediately; lease drains busy without killing.
 func TestScenario4_SwarmYieldsToInteractiveAndComfyUILease(t *testing.T) {
 	now := time.Date(2026, 12, 4, 20, 30, 0, 0, time.UTC)
-	st := makeDanFleet(now)
-	st.Nodes["svr6800k"].Instances["inst_v100"] = &types.InstanceState{
+	st := makeTestFleet(now)
+	st.Nodes["node-cuda"].Instances["inst_v100"] = &types.InstanceState{
 		ID:                       "inst_v100",
-		NodeID:                   "svr6800k",
+		NodeID:                   "node-cuda",
 		Recipe:                   "qwen4-v100-fnfl",
 		Model:                    "qwen4",
 		Status:                   types.InstanceReady,
@@ -480,10 +480,10 @@ func TestScenario4_SwarmYieldsToInteractiveAndComfyUILease(t *testing.T) {
 		t.Fatalf("Interactive chat must immediately get reserved slot 4, got %s (%s)", pChat.Action, pChat.Explain.Reason)
 	}
 
-	// Now acquire a lease on svr6800k while 4 turns are in-flight -> Invariant 1: NEVER kills in-flight, marks draining!
+	// Now acquire a lease on node-cuda while 4 turns are in-flight -> Invariant 1: NEVER kills in-flight, marks draining!
 	evicted, draining, err := eng.AcquireLease(&types.LeaseState{
 		ID:            "lease_clipd_2",
-		NodeID:        "svr6800k",
+		NodeID:        "node-cuda",
 		Owner:         "clipd",
 		Purpose:       "video-clip",
 		AllocatedGPUs: []string{"0000:01:00.0", "0000:02:00.0"},
@@ -499,7 +499,7 @@ func TestScenario4_SwarmYieldsToInteractiveAndComfyUILease(t *testing.T) {
 // Scenario 5: Single-GPU packing (qwen3.5-9b on GPU0 + helper-9b on GPU1 without eviction) + hard RAM guard.
 func TestScenario5_SingleGPUPackingAndRAMConstraint(t *testing.T) {
 	now := time.Date(2026, 12, 4, 20, 40, 0, 0, time.UTC)
-	st := makeDanFleet(now)
+	st := makeTestFleet(now)
 	eng := NewEngine(st, DefaultPolicy())
 
 	// Start qwen3.5-9b (1 GPU, 4 GB RAM).
@@ -515,7 +515,7 @@ func TestScenario5_SingleGPUPackingAndRAMConstraint(t *testing.T) {
 		t.Fatalf("Expected 1-GPU start for qwen3.5-9b, got %s gpus=%v", p1.Action, p1.AssignedGPUs)
 	}
 	gpuA := p1.AssignedGPUs[0]
-	eng.MarkInstanceReady("5900xoma", &types.InstanceState{
+	eng.MarkInstanceReady("node-rocm", &types.InstanceState{
 		ID:             "inst_9b",
 		Recipe:         "qwen35-9b-pc",
 		Model:          "qwen3.5-9b",
@@ -539,9 +539,9 @@ func TestScenario5_SingleGPUPackingAndRAMConstraint(t *testing.T) {
 	}
 
 	// Simulate low host RAM (only 14 GB free, headroom 8 GB -> 6 GB usable) -> 24 GB qwen4-pc-q4 must be rejected cleanly!
-	stLowRAM := makeDanFleet(now)
-	stLowRAM.Nodes["5900xoma"].Host.RAMAvailGB = 14
-	delete(stLowRAM.Nodes, "svr6800k")
+	stLowRAM := makeTestFleet(now)
+	stLowRAM.Nodes["node-rocm"].Host.RAMAvailGB = 14
+	delete(stLowRAM.Nodes, "node-cuda")
 	pRAM := Decide(stLowRAM, types.Request{
 		ID:              "req_ram",
 		Arrival:         now,
@@ -558,9 +558,9 @@ func TestScenario5_SingleGPUPackingAndRAMConstraint(t *testing.T) {
 // Scenario 6: 8 concurrent swarm workers arriving simultaneously on a cold fleet -> singleflight start, zero double-booking.
 func TestScenario6_ConcurrentStampedeSingleflight(t *testing.T) {
 	now := time.Date(2026, 12, 4, 20, 50, 0, 0, time.UTC)
-	st := makeDanFleet(now)
+	st := makeTestFleet(now)
 	// Restrict to V100 box only so all 8 target the exact same cold recipe.
-	delete(st.Nodes, "5900xoma")
+	delete(st.Nodes, "node-rocm")
 	eng := NewEngine(st, DefaultPolicy())
 
 	const workers = 8
@@ -599,15 +599,15 @@ func TestScenario6_ConcurrentStampedeSingleflight(t *testing.T) {
 	if starts != 1 {
 		t.Fatalf("Singleflight violated: expected exactly 1 start_and_route, got %d (queued=%d)", starts, queued)
 	}
-	if eng.PendingReservations("svr6800k") != 1 {
-		t.Fatalf("Expected exactly 1 pending reservation on svr6800k, got %d", eng.PendingReservations("svr6800k"))
+	if eng.PendingReservations("node-cuda") != 1 {
+		t.Fatalf("Expected exactly 1 pending reservation on node-cuda, got %d", eng.PendingReservations("node-cuda"))
 	}
 	if eng.QueueLen() != workers {
 		t.Fatalf("Expected all %d requests waiting for cold instance, got queue len %d", workers, eng.QueueLen())
 	}
 
 	// Instance comes ready (4 slots, 1 interactive-reserved -> 3 batch slots dispatch immediately, 5 stay queued).
-	dispatched := eng.MarkInstanceReady("svr6800k", &types.InstanceState{
+	dispatched := eng.MarkInstanceReady("node-cuda", &types.InstanceState{
 		ID:                       "inst_v100_ready",
 		Recipe:                   "qwen4-v100-fnfl",
 		Model:                    "qwen4",
@@ -624,10 +624,10 @@ func TestScenario6_ConcurrentStampedeSingleflight(t *testing.T) {
 // Scenario 7: 3-tier Qwen4 envelope routing (short text -> PC FNFL HIP; vision or >40K -> PC llama.cpp fallback when V100 leased).
 func TestScenario7_ThreeTierQwen4EnvelopeFiltering(t *testing.T) {
 	now := time.Date(2026, 12, 4, 21, 0, 0, 0, time.UTC)
-	st := makeDanFleet(now)
+	st := makeTestFleet(now)
 	// Lease V100 box so only PC recipes are available.
-	st.Nodes["svr6800k"].Leases["clip"] = &types.LeaseState{
-		ID: "clip", NodeID: "svr6800k", Purpose: "clipd", Active: true,
+	st.Nodes["node-cuda"].Leases["clip"] = &types.LeaseState{
+		ID: "clip", NodeID: "node-cuda", Purpose: "clipd", Active: true,
 		AllocatedGPUs: []string{"0000:01:00.0", "0000:02:00.0"},
 	}
 
@@ -662,10 +662,10 @@ func TestScenario7_ThreeTierQwen4EnvelopeFiltering(t *testing.T) {
 // Scenario 8: Budget never double-counts mutually exclusive cold recipes on the same node and reserves 1 slot for the caller.
 func TestScenario8_BudgetDeduplicatesColdGPUsAndReservesCaller(t *testing.T) {
 	now := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
-	st := makeDanFleet(now)
-	st.Nodes["svr6800k"].Instances["inst_v100"] = &types.InstanceState{
+	st := makeTestFleet(now)
+	st.Nodes["node-cuda"].Instances["inst_v100"] = &types.InstanceState{
 		ID:                       "inst_v100",
-		NodeID:                   "svr6800k",
+		NodeID:                   "node-cuda",
 		Recipe:                   "qwen4-v100-fnfl",
 		Model:                    "qwen4",
 		Status:                   types.InstanceReady,
@@ -689,7 +689,7 @@ func TestScenario8_BudgetDeduplicatesColdGPUsAndReservesCaller(t *testing.T) {
 		t.Fatalf("Expected 5 recommended_subagents (6 - 1 caller reserve), got %d", rep.RecommendedSubagents)
 	}
 	if len(rep.Lanes) != 2 {
-		t.Fatalf("Expected 2 non-overlapping lanes (svr6800k + 5900xoma), got %d (%+v)", len(rep.Lanes), rep.Lanes)
+		t.Fatalf("Expected 2 non-overlapping lanes (node-cuda + node-rocm), got %d (%+v)", len(rep.Lanes), rep.Lanes)
 	}
 
 	// Pinned alias qwen4-v100 only counts V100 lane.
@@ -705,10 +705,10 @@ func TestScenario8_BudgetDeduplicatesColdGPUsAndReservesCaller(t *testing.T) {
 // Scenario 9: Tiny cached tool turns must not poison V100 prefill/decode EWMAs or cause spurious cold starts on PC.
 func TestScenario9_TinyCachedTurnsDoNotPoisonPrefillEWMA(t *testing.T) {
 	now := time.Date(2026, 12, 4, 23, 0, 0, 0, time.UTC)
-	st := makeDanFleet(now)
-	st.Nodes["svr6800k"].Instances["inst_v100"] = &types.InstanceState{
+	st := makeTestFleet(now)
+	st.Nodes["node-cuda"].Instances["inst_v100"] = &types.InstanceState{
 		ID:                       "inst_v100",
-		NodeID:                   "svr6800k",
+		NodeID:                   "node-cuda",
 		Recipe:                   "qwen4-v100-fnfl",
 		Model:                    "qwen4",
 		Status:                   types.InstanceReady,

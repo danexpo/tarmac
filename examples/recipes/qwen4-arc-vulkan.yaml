@@ -1,0 +1,67 @@
+# Example: Off-hours gaming PC overflow recipe on Intel Arc A770 16GB (Vulkan)
+# Short 5-minute idle TTL so VRAM returns to 0% quickly before gaming.
+# For Steam: set Launch Options to `tarmac lease --node gaming-pc --all-gpus --for steam -- %command%`
+recipe: qwen4-arc-vulkan
+model: qwen4
+capabilities:
+  context: 65536
+  max_pool_context: 65536
+  vision: true
+  tools: true
+  slots: 1
+requires:
+  devices: ["0000:08:00.0"]
+  backend: vulkan
+  min_free_vram_gb: 14
+  ram_gb: 12
+  files:
+    - "/opt/engines/llama-vk/bin/llama-server"
+    - "/srv/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+    - "/srv/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf"
+priors:
+  cold_load_s: 12
+  prefill_tps: 315
+  decode_tps: 44
+lifecycle:
+  driver: systemd-scope
+  ttl_s: 300
+  command:
+    - "/opt/engines/llama-vk/bin/llama-server"
+    - "-m"
+    - "/srv/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+    - "--jinja"
+    - "--slots"
+    - "--metrics"
+    - "--host"
+    - "127.0.0.1"
+    - "--port"
+    - "${PORT}"
+    - "-c"
+    - "65536"
+    - "-np"
+    - "1"
+    - "-fa"
+    - "on"
+    - "-ctk"
+    - "q8_0"
+    - "-ctv"
+    - "q8_0"
+    - "-ngl"
+    - "all"
+    - "--load-mode"
+    - "mmap"
+    - "--lazy-mode"
+    - "on"
+    - "-ot"
+    - "per_layer_token_embd=CPU,blk\\.(3[2-9])\\.ffn_.*_exps\\.=CPU"
+  systemd_props: ["MemoryMax=20G", "MemorySwapMax=0"]
+  startup_retries: 1
+  health_url: "http://127.0.0.1:${PORT}/health"
+  health_timeout_s: 60
+telemetry:
+  adapter: llamacpp
+  url: "http://127.0.0.1:${PORT}/metrics"
+  slots_url: "http://127.0.0.1:${PORT}/slots"
+protocol:
+  adapter: llm-api
+  upstream: "http://127.0.0.1:${PORT}"

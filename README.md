@@ -1,95 +1,176 @@
-# Tarmac
+<p align="center">
+  <img src="media/tarmac-hero.png" alt="Tarmac — Hardware-aware local LLM fleet router, scheduler, and GPU lease coordinator for NVIDIA CUDA, AMD ROCm HIP, and Intel Arc Vulkan" width="100%">
+</p>
 
-Hardware-aware local LLM fleet router, scheduler, and GPU/RAM lease coordinator.
+<p align="center">
+  <img src="https://img.shields.io/badge/NVIDIA_CUDA-5B6E84?style=flat-square&labelColor=171C25&logo=nvidia&logoColor=EDE7DA" alt="NVIDIA CUDA">
+  <img src="https://img.shields.io/badge/AMD_ROCm_HIP-D95B32?style=flat-square&labelColor=171C25&logo=amd&logoColor=EDE7DA" alt="AMD ROCm HIP">
+  <img src="https://img.shields.io/badge/Intel_Arc_Vulkan-5FA8A0?style=flat-square&labelColor=171C25&logo=intel&logoColor=EDE7DA" alt="Intel Arc Vulkan">
+  <img src="https://img.shields.io/badge/Go-1.24+-283140?style=flat-square&labelColor=171C25&logo=go&logoColor=EDE7DA" alt="Go 1.24+">
+  <img src="https://img.shields.io/badge/License-MIT-283140?style=flat-square&labelColor=171C25" alt="MIT License">
+</p>
 
-Tarmac sits in front of heterogeneous local machines (mixed AMD/NVIDIA GPUs, bare-metal engines like `llama.cpp`, `Chinook`/`FNFL`, `Maya`, and `Strata`, plus non-LLM GPU services like `ComfyUI`) and routes requests by **predicted completion time**, **KV-cache prefix warmth**, **guaranteed capability envelopes**, and **priority QoS**.
+<p align="center">
+  <strong>Hardware-aware local LLM fleet router, scheduler, and GPU/RAM lease coordinator.</strong><br>
+  Unify heterogeneous machines (mixed <strong>NVIDIA CUDA</strong>, <strong>AMD ROCm HIP</strong>, and <strong>Intel Arc Vulkan/SYCL</strong> GPUs) running bare-metal engines like <code>llama.cpp</code>, <a href="https://github.com/danexpo/chinook">Chinook</a>, and <code>ComfyUI</code> behind one OpenAI + Anthropic endpoint.
+</p>
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture and specification.
+<p align="center">
+  <a href="#live-dashboard">Dashboard</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#gpu-leases--gaming-pc-handoff">GPU Leases</a> ·
+  <a href="#cli-reference">CLI</a> ·
+  <a href="docs/DESIGN.md">Architecture</a>
+</p>
+
+---
+
+## Live Dashboard
+
+Tarmac embeds a zero-dependency web observatory on its `stats_listen` port (`http://<coordinator>:8099/`) showing active delegates/sessions (`Generating` vs `Tooling` between turns), per-node CUDA / ROCm HIP / Arc Vulkan telemetry, live utilization animations, slot occupancy, GPU leases, and recent turn traces.
+
+<p align="center">
+  <img src="media/tarmac-dashboard.png" alt="Tarmac embedded live fleet dashboard across NVIDIA CUDA, AMD ROCm HIP, and Intel Arc Vulkan nodes" width="100%">
+</p>
+
+---
 
 ## Features
 
-- **Hardware-aware scheduling:** Ranks candidate instances across nodes using concurrency-bucketed EWMA prefill/decode telemetry, pooled KV-cache headroom, sticky prefix-hash affinity (HMAC-SHA256 cumulative prompt hashing), and cache-value eviction decay.
+- **ETA & KV-cache-aware scheduling:** Ranks warm and cold placements across nodes by predicted completion time using concurrency-bucketed EWMA prefill/decode telemetry, pooled KV-cache headroom, sticky cumulative prefix-hash affinity (HMAC-SHA256), and cache-value eviction decay.
 - **Guaranteed capability envelopes:** Enforces required context window, vision, and tool-calling constraints per logical model and alias so oversized or multimodal turns never hit an under-provisioned backend.
 - **Priority QoS & aging queue:** `interactive`, `agent`, and `batch` priority classes with interactive slot reservation, global aging queue, and first-byte failover with automatic unhealthy-instance quarantine.
-- **Heterogeneous node agents:** Probes AMD DRM/KFD (PCI → ROCm index mapping) and NVIDIA (`nvidia-smi` with `/proc/driver/nvidia` fallback) plus host RAM/load. Manages backend lifecycles via `systemd-scope` (with `MemoryMax`/`MemorySwapMax` and GPU isolation), `systemd-unit`, or `external` attach.
-- **Whole-card GPU/RAM leases:** Reserve one GPU, all GPUs, or a specific PCI device on any node for benchmarks, kernel profiling, or training runs — Tarmac drains/unloads conflicting models and blocks new routes until the command exits or the lease is released/expires.
-- **Protocol & service support:** OpenAI Chat Completions, stateless OpenAI Responses, Anthropic Messages + `count_tokens`, HTTP+WebSocket service passthrough (`/upstream/<service>/*`), and `llama-swap`-compatible status/pause endpoints.
-- **Zero-downtime config reload:** Atomic hot-reload via `tarmac reload` or `SIGHUP`. Single static Go binary (`CGO_ENABLED=0`, sole dependency `gopkg.in/yaml.v3`).
+- **Heterogeneous 3-vendor node agents:**
+  - **NVIDIA (CUDA):** `nvidia-smi` with `/proc/driver/nvidia` fallback and `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
+  - **AMD (ROCm HIP):** DRM sysfs + KFD topology PCI-to-ROCm index mapping (`ROCR_VISIBLE_DEVICES`, never polluting `CUDA_VISIBLE_DEVICES`).
+  - **Intel Arc (Vulkan / SYCL):** Discrete `i915`/`xe` DRM BAR + `hwmon` temp/energy delta probing (`GGML_VK_VISIBLE_DEVICES` / `ONEAPI_DEVICE_SELECTOR`).
+  - Manages backend lifecycles via `systemd-scope` (with `MemoryMax`/`MemorySwapMax` and per-recipe idle `ttl_s`), `systemd-unit`, or `external` attach, plus `foreign_busy` protection for unmanaged GPU workloads.
+- **Whole-card GPU/RAM leases:** Reserve one GPU, all GPUs, or a specific PCI device on any node for benchmarks, kernel profiling, or gaming — Tarmac drains/unloads conflicting models and blocks new routes until the command exits or the lease is released/expires.
+- **Protocol & service support:** OpenAI Chat Completions, stateless OpenAI Responses, Anthropic Messages + `count_tokens`, HTTP+WebSocket service passthrough (`/upstream/<service>/*` for ComfyUI, etc.), and `llama-swap`-compatible status/pause endpoints.
+- **Single static binary:** `CGO_ENABLED=0` Go binary with one external dependency (`gopkg.in/yaml.v3`) and zero-downtime `tarmac reload` / `SIGHUP` config hot-reload.
 
-## Status
-
-- **Milestone 0 (complete)** — Pure-function scheduler core, strict config/recipe schemas, request envelope extractor, and deterministic multi-node scenario tests.
-- **Milestone 1 (complete)** — OpenAI/Anthropic streaming passthrough proxy, EWMA telemetry & SSE timings sniffing, sticky-hash persistence, and `external` backend routing.
-- **Milestone 2 (complete)** — Multi-node coordinator + node agents, desired-state reconciliation & restart adoption, `systemd-scope` / `systemd-unit` drivers, `/upstream/<service>/*` HTTP+WebSocket passthrough, and GPU/RAM leases (`lease`, `unlease`, TTL reaping).
+---
 
 ## Build & Test
 
-Requires Go 1.24+ (toolchain pinned in `mise.toml`):
+Requires Go 1.24+:
 
 ```bash
-# Run full test suite with race detector
-mise exec -- go test -race -count=1 ./...
+# Vet and run the full test suite with race detector
+go vet ./...
+go test -race -count=1 ./...
 
-# Include host-level hardware/systemd checks on Linux
-TARMAC_REAL_HOST=1 mise exec -- go test -race -count=1 ./...
+# Include Linux host hardware/systemd checks
+TARMAC_REAL_HOST=1 go test -race -count=1 ./...
 
-# Build static Linux binary
-CGO_ENABLED=0 mise exec -- go build -trimpath -o bin/tarmac ./cmd/tarmac
+# Build a static Linux binary
+CGO_ENABLED=0 go build -trimpath -o bin/tarmac ./cmd/tarmac
 ```
 
-## Quickstart
+---
 
-### Single-node (`tarmac up`)
+## Quick Start
+
+Sample configurations, 3-vendor recipes, and systemd units live in [`examples/`](examples/).
+
+### 1. Single-node (`tarmac up`)
 
 Run coordinator + embedded local agent in one process:
 
 ```bash
-tarmac validate --config ./coordinator.yaml --recipes ./recipes
-tarmac up --config ./coordinator.yaml --recipes ./recipes --node my-box
+mkdir -p ./secrets ./state
+openssl rand -hex 24 > ./secrets/cluster.key
+openssl rand -hex 24 > ./secrets/admin.key
+openssl rand -hex 24 > ./secrets/webui.key
+openssl rand -hex 24 > ./secrets/agents.key
+chmod 600 ./secrets/*.key
+
+cp examples/coordinator.yaml ./coordinator.yaml
+tarmac validate --config ./coordinator.yaml --recipes examples/recipes
+tarmac up --config ./coordinator.yaml --recipes examples/recipes --node my-node
 ```
 
-### Multi-node (`coordinator` + `agent`)
+### 2. Multi-node (`coordinator` + `agent`)
 
-1. Start the coordinator on a lightweight host:
+1. Start the coordinator on any always-on host (even a low-power CPU box):
    ```bash
-   tarmac coordinator --config /path/to/coordinator.yaml
+   tarmac coordinator --config /etc/tarmac/coordinator.yaml
    ```
-2. Start a node agent on each GPU host (using the shared `cluster.key`):
+2. Start a node agent on each GPU host (sharing `cluster.key`, restricting `:8190` in your firewall to the coordinator IP):
    ```bash
    tarmac agent \
-     --node gpu-node-1 \
-     --coordinator http://<coordinator-host>:8092 \
-     --cluster-key /path/to/cluster.key \
-     --recipes /path/to/recipes \
+     --node node-cuda \
+     --coordinator http://10.0.0.1:8092 \
+     --cluster-key /etc/tarmac/secrets/cluster.key \
+     --recipes /etc/tarmac/recipes \
      --listen 0.0.0.0:8190 \
-     --data-addr http://<gpu-node-1-ip>:8190 \
+     --data-addr http://10.0.0.10:8190 \
      --state /var/lib/tarmac/agent.json
    ```
+3. Point OpenAI / Anthropic clients at `http://10.0.0.1:8092/v1` and open the live dashboard at `http://10.0.0.1:8099/`.
+
+See [`examples/systemd/`](examples/systemd/) for ready-to-adapt systemd units.
+
+---
+
+## GPU Leases & Gaming PC Handoff
+
+Use `tarmac lease` to claim GPUs exclusively for benchmarks, profiling, or off-hours gaming PCs:
+
+```bash
+# Reserve all GPUs on a node for the duration of a command (auto-releases on exit)
+tarmac lease --node node-rocm --all-gpus --for bench -- ./run-bench.sh
+
+# Steam Launch Option on an off-hours gaming PC (evicts idle LLM on launch, hands GPU back on exit)
+tarmac lease --node gaming-pc --all-gpus --for steam -- %command%
+
+# Reserve a single card (lets 1-GPU recipes keep running on the other card)
+tarmac lease --node node-rocm --gpu-count 1 --for eval -- ./eval.sh
+
+# Persistent lease with TTL, released manually
+tarmac lease --node node-rocm --all-gpus --ttl 3600 --for debug
+tarmac leases
+tarmac unlease <lease-id>   # or: tarmac unlease --all
+```
+
+---
 
 ## CLI Reference
 
-Set `TARMAC_URL` and `TARMAC_KEY_FILE` (or pass `--url` and `--key-file`) for control-plane commands:
+Set `TARMAC_URL` and `TARMAC_KEY_FILE` (or pass `--url` and `--key-file`):
 
 ```bash
 tarmac status [--json]                             # Fleet nodes, GPUs, instances, speeds, leases
-tarmac budget --model <id> [--priority ...]        # Live available concurrency & headroom
-tarmac explain <req-id> [--json]                   # Routing trace for a request ID
+tarmac budget --model <id> [--priority agent|batch|interactive]
+                                                   # Live concurrency & recommended_subagents
+tarmac explain <req-id> [--json]                   # Full routing decision trace for a request ID
 tarmac lease --node <id> [--all-gpus | --gpu-count N | --gpu PCI] \
              [--for label] [--ttl S] [--restore] [--scope] [-- <cmd...>]
 tarmac unlease <lease-id> | --all                  # Release persistent lease(s)
 tarmac leases                                      # List active leases
 tarmac pin <model> <recipe|@node|recipe@node>      # Pin a logical model
 tarmac unpin <model>                               # Clear a model pin
-tarmac drain <node-id> / tarmac undrain <node-id>  # Maintenance drain/undrain
-tarmac reload                                      # Hot-reload coordinator.yaml
-tarmac env claude --config <yaml> --model <id>     # Print Claude Code env vars for a model
-tarmac validate --config <yaml> [--recipes <dir>]  # Validate config & recipes
+tarmac drain <node-id> / tarmac undrain <node-id>  # Maintenance drain / undrain
+tarmac reload                                      # Zero-downtime hot-reload of coordinator.yaml
+tarmac env claude --config <yaml> --model <id>     # Print Claude Code context env vars for a model
+tarmac validate --config <yaml> [--recipes <dir>]  # Validate coordinator config & recipes
 tarmac version                                     # Print build info
 ```
 
+---
+
 ## HTTP API Summary
 
-- **Data plane:** `POST /v1/chat/completions`, `POST /v1/responses` (stateless), `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
-- **Services:** `/upstream/<service>/*` (HTTP + WebSocket passthrough with on-demand startup)
-- **Control plane (admin key):** `/v1/tarmac/status`, `/v1/tarmac/budget`, `/v1/tarmac/explain/<req-id>`, `/v1/tarmac/pins`, `/v1/tarmac/nodes/<id>/drain`, `/v1/tarmac/leases`, `/v1/tarmac/reload`
-- **Compatibility & stats:** `/running`, `/api/models/pause|resume|unload`, `/upstream/<model>/health`, `/api/stats`, `/api/dashboard`, and embedded live web dashboard at `/` (`/ui`) on `stats_listen`
+- **Data plane (`:8092`):** `POST /v1/chat/completions`, `POST /v1/responses` (stateless), `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
+- **Services (`:8092`):** `/upstream/<service>/*` (HTTP + WebSocket passthrough with on-demand startup)
+- **Control plane (`:8092`, admin key):** `/v1/tarmac/status`, `/v1/tarmac/dashboard`, `/v1/tarmac/budget`, `/v1/tarmac/explain/<req-id>`, `/v1/tarmac/pins`, `/v1/tarmac/nodes/<id>/drain`, `/v1/tarmac/leases`, `/v1/tarmac/reload`
+- **Observability & dashboard (`:8099`):** `/` (`/ui`) embedded dashboard, `/api/dashboard`, `/api/stats`, `/health`
+- **`llama-swap` compatibility (`:8092`):** `/running`, `/api/models/pause|resume|unload`, `/upstream/<model>/health`
+
+---
+
+## Documentation & License
+
+- [docs/DESIGN.md](docs/DESIGN.md) — Full architecture, scheduling equations, invariants, and protocol specification.
+- [LICENSE](LICENSE) — MIT License.

@@ -1,0 +1,17 @@
+[Unit]
+Description=Tarmac Fleet Coordinator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tarmac
+WorkingDirectory=/etc/tarmac
+ExecStart=/usr/local/bin/tarmac coordinator --config /etc/tarmac/coordinator.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -298,7 +298,7 @@ func (a *Agent) Run(ctx context.Context) {
 }
 
 // probeExternalRecipes attaches already-running `driver: external` local services
-// automatically so pre-existing systemd services (like fnfl-qwen4 on svr6800k)
+// automatically so pre-existing systemd services (like external engine units)
 // appear immediately as ready in coordinator status and budget without waiting for a cold start.
 func (a *Agent) probeExternalRecipes(ctx context.Context) {
 	a.mu.Lock()

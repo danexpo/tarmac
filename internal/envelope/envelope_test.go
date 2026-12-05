@@ -204,10 +204,10 @@ func TestHeaders(t *testing.T) {
 	body := map[string]any{"model": "m", "messages": []any{map[string]any{"role": "user", "content": "x"}}}
 	h := http.Header{}
 	h.Set(HeaderPriority, "Batch")
-	h.Set(HeaderPin, "qwen4-pc-fnfl@5900xoma")
+	h.Set(HeaderPin, "qwen4-pc-fnfl@node-rocm")
 	h.Set(HeaderMaxWaitMs, "2500")
 	req := extract(t, types.ProtocolOpenAIChat, h, body)
-	if req.Priority != types.PriorityBatch || req.PinRecipe != "qwen4-pc-fnfl" || req.PinNode != "5900xoma" || req.MaxWait != 2500*time.Millisecond {
+	if req.Priority != types.PriorityBatch || req.PinRecipe != "qwen4-pc-fnfl" || req.PinNode != "node-rocm" || req.MaxWait != 2500*time.Millisecond {
 		t.Fatalf("headers = %+v", req)
 	}
 
@@ -239,9 +239,9 @@ func TestHeaders(t *testing.T) {
 func TestParsePin(t *testing.T) {
 	for _, tc := range []struct{ in, node, recipe string }{
 		{"qwen4-pc-fnfl", "", "qwen4-pc-fnfl"},
-		{"qwen4-pc-fnfl@5900xoma", "5900xoma", "qwen4-pc-fnfl"},
-		{"@svr6800k", "svr6800k", ""},
-		{"node:svr6800k", "svr6800k", ""},
+		{"qwen4-pc-fnfl@node-rocm", "node-rocm", "qwen4-pc-fnfl"},
+		{"@node-cuda", "node-cuda", ""},
+		{"node:node-cuda", "node-cuda", ""},
 		{"recipe:xs", "", "xs"},
 		{" xs @ box ", "box", "xs"},
 	} {

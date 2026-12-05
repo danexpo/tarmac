@@ -67,8 +67,8 @@ func TestMilestone1_CoordinatorLivePollerProxyPersistAndReload(t *testing.T) {
 
 	dir := t.TempDir()
 	secretsDir := filepath.Join(dir, "secrets")
-	v100Dir := filepath.Join(dir, "recipes", "svr6800k")
-	pcDir := filepath.Join(dir, "recipes", "5900xoma")
+	v100Dir := filepath.Join(dir, "recipes", "node-cuda")
+	pcDir := filepath.Join(dir, "recipes", "node-rocm")
 	for _, p := range []string{secretsDir, v100Dir, pcDir} {
 		if err := os.MkdirAll(p, 0o755); err != nil {
 			t.Fatal(err)
@@ -179,7 +179,7 @@ protocol: { adapter: llm-api, upstream: "%s" }
 		t.Fatalf("expected 200 v100-ok, got %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 	reqID := resp.Header.Get("X-Tarmac-Request-Id")
-	if resp.Header.Get("X-Tarmac-Node") != "svr6800k" || reqID == "" {
+	if resp.Header.Get("X-Tarmac-Node") != "node-cuda" || reqID == "" {
 		t.Fatalf("unexpected headers: node=%q reqID=%q", resp.Header.Get("X-Tarmac-Node"), reqID)
 	}
 

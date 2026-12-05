@@ -113,7 +113,7 @@ func TestProbeHost(t *testing.T) {
 	}
 }
 
-// The real 5900xOMA layout: DRM card0 = 0000:0f:00.0 but KFD lists 0c first,
+// The real node-rocm layout: DRM card0 = 0000:0f:00.0 but KFD lists 0c first,
 // so card0 is ROCm device 1.
 func TestProbeAMDGPU_KFDMapping(t *testing.T) {
 	root := t.TempDir()
@@ -227,7 +227,7 @@ func TestPCIeGenFromSpeed(t *testing.T) {
 	}
 }
 
-// Real output from the svr6800k V100 box (two PG500-216 boards), plus an A770-era
+// Real output from the node-cuda V100 box (two PG500-216 boards), plus an A770-era
 // consumer card with unsupported fields.
 const smiFixture = `0, 00000000:1A:00.0, GPU-8d2a1f3c-0b5e-4e1a-9c7d-1f2e3d4c5b6a, Tesla PG500-216, 32768, 29541, 87, 61, 212.43, 3, 3
 1, 00000000:3B:00.0, GPU-11223344-5566-7788-99aa-bbccddeeff00, Tesla PG500-216, 32768, 4, 0, 34, 24.91, 1, 3

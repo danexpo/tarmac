@@ -17,7 +17,7 @@ func TestAgentHeartbeatWatchAndLeaseAPI(t *testing.T) {
 
 	// 1) Heartbeat rejected without cluster secret.
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/v1/tarmac/agent/heartbeat", bytes.NewBufferString(`{"node_id":"5900xoma"}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/tarmac/agent/heartbeat", bytes.NewBufferString(`{"node_id":"node-rocm"}`))
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without cluster secret, got %d", rec.Code)
@@ -25,7 +25,7 @@ func TestAgentHeartbeatWatchAndLeaseAPI(t *testing.T) {
 
 	// 2) Valid agent heartbeat registers GPUs & returns DesiredState.
 	hbBytes, _ := json.Marshal(types.AgentHeartbeat{
-		NodeID:   "5900xoma",
+		NodeID:   "node-rocm",
 		DataAddr: "http://127.0.0.1:8190",
 		Host:     types.HostState{RAMTotalGB: 128, RAMAvailGB: 96, RAMHeadroomGB: 8},
 		GPUs: []types.GPUState{
@@ -41,14 +41,14 @@ func TestAgentHeartbeatWatchAndLeaseAPI(t *testing.T) {
 		t.Fatalf("expected 200 on valid heartbeat, got %d: %s", rec2.Code, rec2.Body.String())
 	}
 	var ds types.DesiredState
-	if err := json.Unmarshal(rec2.Body.Bytes(), &ds); err != nil || ds.NodeID != "5900xoma" || ds.Epoch == 0 {
+	if err := json.Unmarshal(rec2.Body.Bytes(), &ds); err != nil || ds.NodeID != "node-rocm" || ds.Epoch == 0 {
 		t.Fatalf("unexpected DesiredState: %+v (err=%v)", ds, err)
 	}
 
 	// 3) Admin requests a 1-GPU lease -> receives mapped GPU index & PCI address.
 	rec3 := httptest.NewRecorder()
 	req3 := httptest.NewRequest(http.MethodPost, "/v1/tarmac/leases",
-		bytes.NewBufferString(`{"node":"5900xoma","owner":"dan","purpose":"eval","gpu_count":1,"ram_gb":16}`))
+		bytes.NewBufferString(`{"node":"node-rocm","owner":"dan","purpose":"eval","gpu_count":1,"ram_gb":16}`))
 	req3.Header.Set("Authorization", "Bearer sk-admin")
 	h.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusOK {
@@ -61,7 +61,7 @@ func TestAgentHeartbeatWatchAndLeaseAPI(t *testing.T) {
 
 	// 4) Agent watch with old revision returns immediately with the new lease!
 	rec4 := httptest.NewRecorder()
-	req4 := httptest.NewRequest(http.MethodGet, "/v1/tarmac/agent/watch?node=5900xoma&since_rev=0&timeout_ms=500", nil)
+	req4 := httptest.NewRequest(http.MethodGet, "/v1/tarmac/agent/watch?node=node-rocm&since_rev=0&timeout_ms=500", nil)
 	req4.Header.Set(HeaderClusterSecret, "test-server-secret-32-bytes-long")
 	h.ServeHTTP(rec4, req4)
 	if rec4.Code != http.StatusOK {

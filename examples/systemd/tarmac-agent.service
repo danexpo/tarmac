@@ -1,0 +1,22 @@
+[Unit]
+Description=Tarmac Node Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/etc/tarmac
+ExecStart=/usr/local/bin/tarmac agent \
+  --node node-gpu-1 \
+  --coordinator http://10.0.0.1:8092 \
+  --cluster-key /etc/tarmac/secrets/cluster.key \
+  --recipes /etc/tarmac/recipes \
+  --listen 0.0.0.0:8190 \
+  --data-addr http://10.0.0.10:8190 \
+  --state /var/lib/tarmac/agent.json
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

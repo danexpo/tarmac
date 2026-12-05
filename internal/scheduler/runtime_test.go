@@ -10,12 +10,12 @@ import (
 
 func TestQueueWaitDispatchAndClientCancel(t *testing.T) {
 	now := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
-	st := makeDanFleet(now)
-	delete(st.Nodes, "5900xoma")
+	st := makeTestFleet(now)
+	delete(st.Nodes, "node-rocm")
 
 	// Single-slot V100 instance currently busy.
-	st.Nodes["svr6800k"].Instances["inst_v100"] = &types.InstanceState{
-		ID: "inst_v100", NodeID: "svr6800k", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
+	st.Nodes["node-cuda"].Instances["inst_v100"] = &types.InstanceState{
+		ID: "inst_v100", NodeID: "node-cuda", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
 		Status: types.InstanceReady, AllocatedGPUs: []string{"0000:01:00.0", "0000:02:00.0"},
 		SlotsTotal: 1, LastUsed: now,
 	}
@@ -77,12 +77,12 @@ func TestQueueWaitDispatchAndClientCancel(t *testing.T) {
 
 func TestRecordFailureQuarantineAndSyncExternal(t *testing.T) {
 	now := time.Date(2026, 12, 4, 22, 10, 0, 0, time.UTC)
-	st := makeDanFleet(now)
+	st := makeTestFleet(now)
 	eng := NewEngine(st, DefaultPolicy())
 
 	// Sync V100 external instance ready -> appears in StatusSnapshot.
 	eng.SyncExternalInstance(ExternalSync{
-		NodeID:     "svr6800k",
+		NodeID:     "node-cuda",
 		InstanceID: "ext_v100",
 		RecipeName: "qwen4-v100-fnfl",
 		Healthy:    true,
@@ -97,12 +97,12 @@ func TestRecordFailureQuarantineAndSyncExternal(t *testing.T) {
 	}
 
 	// Quarantine V100 instance immediately after connection failure -> next qwen4 request routes to PC!
-	eng.RecordFailure("svr6800k", "ext_v100", 30*time.Second, true)
+	eng.RecordFailure("node-cuda", "ext_v100", 30*time.Second, true)
 	p := eng.Submit(types.Request{
 		ID: "req_failover", Arrival: now, RequestedModel: "qwen4", Priority: types.PriorityAgent,
 		SessionKey: "s_fo", EstPromptTokens: 4000,
 	})
-	if p.TargetNodeID != "5900xoma" {
-		t.Fatalf("expected failover to 5900xoma while ext_v100 quarantined, got %s (%s)", p.TargetNodeID, p.Explain.Reason)
+	if p.TargetNodeID != "node-rocm" {
+		t.Fatalf("expected failover to node-rocm while ext_v100 quarantined, got %s (%s)", p.TargetNodeID, p.Explain.Reason)
 	}
 }

@@ -49,8 +49,8 @@ func setupProxyTest(t *testing.T, v100URL, pcURL string) (*Handler, *scheduler.E
 	now := time.Now()
 	st := scheduler.NewFleetState(now)
 	st.Models = cfg.Models
-	st.Nodes["svr6800k"] = &types.NodeState{
-		ID:            "svr6800k",
+	st.Nodes["node-cuda"] = &types.NodeState{
+		ID:            "node-cuda",
 		Health:        types.NodeHealthy,
 		LastHeartbeat: now,
 		AvailableRecipes: map[string]types.RecipeSpec{
@@ -64,13 +64,13 @@ func setupProxyTest(t *testing.T, v100URL, pcURL string) (*Handler, *scheduler.E
 		},
 		Instances: map[string]*types.InstanceState{
 			"inst_v100": {
-				ID: "inst_v100", NodeID: "svr6800k", Recipe: "qwen4-v100", Model: "qwen4",
+				ID: "inst_v100", NodeID: "node-cuda", Recipe: "qwen4-v100", Model: "qwen4",
 				Status: types.InstanceReady, SlotsTotal: 2, LastUsed: now,
 			},
 		},
 	}
-	st.Nodes["5900xoma"] = &types.NodeState{
-		ID:            "5900xoma",
+	st.Nodes["node-rocm"] = &types.NodeState{
+		ID:            "node-rocm",
 		Health:        types.NodeHealthy,
 		LastHeartbeat: now,
 		AvailableRecipes: map[string]types.RecipeSpec{
@@ -84,7 +84,7 @@ func setupProxyTest(t *testing.T, v100URL, pcURL string) (*Handler, *scheduler.E
 		},
 		Instances: map[string]*types.InstanceState{
 			"inst_pc": {
-				ID: "inst_pc", NodeID: "5900xoma", Recipe: "qwen4-pc", Model: "qwen4",
+				ID: "inst_pc", NodeID: "node-rocm", Recipe: "qwen4-pc", Model: "qwen4",
 				Status: types.InstanceReady, SlotsTotal: 1, LastUsed: now,
 			},
 		},
@@ -131,7 +131,7 @@ func TestOpenAIStreamingAndUsageCalibration(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(data))
 	}
-	if resp.Header.Get("X-Tarmac-Node") != "svr6800k" || resp.Header.Get("X-Tarmac-Recipe") != "qwen4-v100" {
+	if resp.Header.Get("X-Tarmac-Node") != "node-cuda" || resp.Header.Get("X-Tarmac-Recipe") != "qwen4-v100" {
 		t.Fatalf("unexpected routing headers: node=%q recipe=%q", resp.Header.Get("X-Tarmac-Node"), resp.Header.Get("X-Tarmac-Recipe"))
 	}
 	if !strings.Contains(string(data), "Hello") {
@@ -177,8 +177,8 @@ func TestFirstByteFailoverQuarantinesBadUpstream(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("expected 200 after failover, got %d: %s", resp.StatusCode, string(b))
 	}
-	if resp.Header.Get("X-Tarmac-Node") != "5900xoma" {
-		t.Fatalf("expected failover to 5900xoma, got %q", resp.Header.Get("X-Tarmac-Node"))
+	if resp.Header.Get("X-Tarmac-Node") != "node-rocm" {
+		t.Fatalf("expected failover to node-rocm, got %q", resp.Header.Get("X-Tarmac-Node"))
 	}
 	if v100Calls.Load() != 1 {
 		t.Fatalf("expected v100 tried once before quarantine, got %d", v100Calls.Load())

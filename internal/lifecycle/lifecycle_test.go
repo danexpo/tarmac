@@ -648,7 +648,7 @@ func TestReAdoptAfterAgentRestart(t *testing.T) {
 	err = store.Update(func(p *PersistedState) {
 		p.Instances["live"] = h
 		p.Instances["dead"] = Handle{InstanceID: "dead", Recipe: "gone", Driver: DriverSystemdScope, UnitName: InstanceScopeUnit("gone")}
-		p.Instances["ext"] = Handle{InstanceID: "ext", Recipe: "sfnx", Driver: DriverExternal, UpstreamURL: "http://svr6800k:8080"}
+		p.Instances["ext"] = Handle{InstanceID: "ext", Recipe: "sfnx", Driver: DriverExternal, UpstreamURL: "http://node-cuda:8080"}
 		p.Instances["unit"] = Handle{InstanceID: "unit", Recipe: "comfy", Driver: DriverSystemdUnit, UnitName: "comfyui.service"}
 		p.Leases["l-live"] = LeaseRecord{ID: "l-live", UnitName: LeaseScopeUnit("l-live")}
 		p.Leases["l-dead"] = LeaseRecord{ID: "l-dead", UnitName: LeaseScopeUnit("l-dead")}

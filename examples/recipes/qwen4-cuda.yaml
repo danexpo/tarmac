@@ -1,0 +1,28 @@
+# Example: Attach to an already-running CUDA engine (e.g. 2x Tesla V100 running Chinook/llama-server)
+recipe: qwen4-cuda
+model: qwen4
+capabilities:
+  context: 262144
+  max_pool_context: 524288
+  vision: true
+  tools: true
+  slots: 4
+  interactive_reserved_slots: 1
+requires:
+  devices: ["0000:01:00.0", "0000:02:00.0"]
+  backend: cuda
+  ram_gb: 16
+priors:
+  cold_load_s: 18
+  prefill_tps: 6300
+  decode_tps: 286
+lifecycle:
+  driver: external
+  health_url: "http://127.0.0.1:8083/health"
+telemetry:
+  adapter: llamacpp
+  url: "http://127.0.0.1:8083/metrics"
+  slots_url: "http://127.0.0.1:8083/slots"
+protocol:
+  adapter: llm-api
+  upstream: "http://127.0.0.1:8083"

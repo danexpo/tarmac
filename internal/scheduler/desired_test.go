@@ -19,8 +19,8 @@ func TestDesiredStateReconciliationAndCoordinatorRestartAdoption(t *testing.T) {
 
 	// Simulate coordinator restart: agent sends first heartbeat with an already-running engine & lease!
 	desired := eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
-		NodeID:   "svr6800k",
-		DataAddr: "http://192.168.1.104:8190",
+		NodeID:   "node-cuda",
+		DataAddr: "http://10.0.0.10:8190",
 		Host:     types.HostState{RAMTotalGB: 128, RAMAvailGB: 96, RAMHeadroomGB: 8},
 		GPUs: []types.GPUState{
 			{PCIAddr: "0000:01:00.0", BackendIndex: 0, Backend: "cuda", VRAMTotalGB: 32, VRAMUsedGB: 24},
@@ -37,7 +37,7 @@ func TestDesiredStateReconciliationAndCoordinatorRestartAdoption(t *testing.T) {
 		ObservedInstances: []types.ObservedInstance{
 			{
 				InstanceID: "inst_qwen4-v100-fnfl", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
-				Status: types.InstanceReady, Port: 18100, UpstreamURL: "http://192.168.1.104:8190/proxy/inst_qwen4-v100-fnfl",
+				Status: types.InstanceReady, Port: 18100, UpstreamURL: "http://10.0.0.10:8190/proxy/inst_qwen4-v100-fnfl",
 				GPUs: []string{"0000:01:00.0", "0000:02:00.0"}, RAMGB: 16, SlotsTotal: 4,
 			},
 		},
@@ -49,15 +49,15 @@ func TestDesiredStateReconciliationAndCoordinatorRestartAdoption(t *testing.T) {
 	}
 
 	// UpstreamTarget MUST resolve to agent-proxied UpstreamURL!
-	u, _, ok := eng.UpstreamTarget("svr6800k", "qwen4-v100-fnfl")
-	if !ok || u != "http://192.168.1.104:8190/proxy/inst_qwen4-v100-fnfl" {
+	u, _, ok := eng.UpstreamTarget("node-cuda", "qwen4-v100-fnfl")
+	if !ok || u != "http://10.0.0.10:8190/proxy/inst_qwen4-v100-fnfl" {
 		t.Fatalf("expected agent proxy upstream URL, got ok=%v url=%q", ok, u)
 	}
 
 	// Start a WatchDesired long-poll in background, then request a lease with RestorePrevious=true.
 	watchDone := make(chan types.DesiredState, 1)
 	go func() {
-		ds, err := eng.WatchDesired(context.Background(), "svr6800k", desired.Revision)
+		ds, err := eng.WatchDesired(context.Background(), "node-cuda", desired.Revision)
 		if err == nil {
 			watchDone <- ds
 		}
@@ -65,7 +65,7 @@ func TestDesiredStateReconciliationAndCoordinatorRestartAdoption(t *testing.T) {
 	time.Sleep(15 * time.Millisecond)
 
 	grant, err := eng.RequestLease(LeaseRequest{
-		NodeID:          "svr6800k",
+		NodeID:          "node-cuda",
 		Owner:           "clipd",
 		Purpose:         "video-clip",
 		AllGPUs:         true,
@@ -95,7 +95,7 @@ func TestDesiredStateReconciliationAndCoordinatorRestartAdoption(t *testing.T) {
 	if len(restored) != 1 || restored[0] != "qwen4-v100-fnfl" {
 		t.Fatalf("expected qwen4-v100-fnfl restored, got %v", restored)
 	}
-	after := eng.DesiredState("svr6800k")
+	after := eng.DesiredState("node-cuda")
 	if len(after.Instances) != 1 || len(after.Leases) != 0 {
 		t.Fatalf("expected 1 restored instance and 0 leases, got %+v", after)
 	}
@@ -103,48 +103,48 @@ func TestDesiredStateReconciliationAndCoordinatorRestartAdoption(t *testing.T) {
 
 func TestReapIdleRespectsPinnedAndWarmupUnusedTTL(t *testing.T) {
 	now := time.Date(2026, 12, 4, 22, 40, 0, 0, time.UTC)
-	st := makeDanFleet(now)
+	st := makeTestFleet(now)
 	pinnedTTL := 0
-	r := st.Nodes["svr6800k"].AvailableRecipes["qwen4-v100-fnfl"]
+	r := st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"]
 	r.Lifecycle.Driver = "systemd-unit"
 	r.Lifecycle.TTLS = &pinnedTTL
-	st.Nodes["svr6800k"].AvailableRecipes["qwen4-v100-fnfl"] = r
+	st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"] = r
 
-	rPC := st.Nodes["5900xoma"].AvailableRecipes["qwen4-pc-fnfl"]
+	rPC := st.Nodes["node-rocm"].AvailableRecipes["qwen4-pc-fnfl"]
 	rPC.Lifecycle.Driver = "systemd-scope"
-	st.Nodes["5900xoma"].AvailableRecipes["qwen4-pc-fnfl"] = rPC
+	st.Nodes["node-rocm"].AvailableRecipes["qwen4-pc-fnfl"] = rPC
 
 	eng := NewEngine(st, DefaultPolicy())
 
 	// Seed both instances via heartbeat so they're adopted into DesiredState.
 	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
-		NodeID: "svr6800k",
+		NodeID: "node-cuda",
 		ObservedInstances: []types.ObservedInstance{
 			{InstanceID: "inst_v100", Recipe: "qwen4-v100-fnfl", Model: "qwen4", Status: types.InstanceReady, IdleMS: 7200_000},
 		},
 	})
 	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
-		NodeID: "5900xoma",
+		NodeID: "node-rocm",
 		ObservedInstances: []types.ObservedInstance{
 			{InstanceID: "inst_pc", Recipe: "qwen4-pc-fnfl", Model: "qwen4", Status: types.InstanceReady, IdleMS: 2000_000},
 		},
 	})
 
 	reaped := eng.ReapIdle(1800)
-	if len(reaped) != 1 || reaped[0] != "5900xoma/qwen4-pc-fnfl" {
+	if len(reaped) != 1 || reaped[0] != "node-rocm/qwen4-pc-fnfl" {
 		t.Fatalf("expected only non-pinned PC instance reaped, got %v", reaped)
 	}
 }
 
 func TestReapExpiredLeasesHonorsTTLAndRestoresPrevious(t *testing.T) {
 	now := time.Date(2026, 12, 4, 22, 50, 0, 0, time.UTC)
-	st := makeDanFleet(now)
+	st := makeTestFleet(now)
 	eng := NewEngine(st, DefaultPolicy())
 
-	// Seed a warm instance on svr6800k so RestorePrevious has something to restore.
+	// Seed a warm instance on node-cuda so RestorePrevious has something to restore.
 	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
-		NodeID: "svr6800k",
-		GPUs:   st.Nodes["svr6800k"].GPUs,
+		NodeID: "node-cuda",
+		GPUs:   st.Nodes["node-cuda"].GPUs,
 		ObservedInstances: []types.ObservedInstance{
 			{
 				InstanceID: "inst_v100", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
@@ -153,17 +153,17 @@ func TestReapExpiredLeasesHonorsTTLAndRestoresPrevious(t *testing.T) {
 		},
 	})
 
-	// Lease 1: standalone with 60s TTL + RestorePrevious on svr6800k.
+	// Lease 1: standalone with 60s TTL + RestorePrevious on node-cuda.
 	g1, err := eng.RequestLease(LeaseRequest{
-		NodeID: "svr6800k", Owner: "dan", Purpose: "manual-test",
+		NodeID: "node-cuda", Owner: "dan", Purpose: "manual-test",
 		AllGPUs: true, TTLSeconds: 60, RestorePrevious: true,
 	})
 	if err != nil {
 		t.Fatalf("RequestLease g1 failed: %v", err)
 	}
-	// Lease 2: command-scoped with TTL=0 (never auto-expires) on 5900xoma.
+	// Lease 2: command-scoped with TTL=0 (never auto-expires) on node-rocm.
 	g2, err := eng.RequestLease(LeaseRequest{
-		NodeID: "5900xoma", Owner: "dan", Purpose: "long-eval",
+		NodeID: "node-rocm", Owner: "dan", Purpose: "long-eval",
 		GPUCount: 1, TTLSeconds: 0,
 	})
 	if err != nil {
@@ -186,7 +186,7 @@ func TestReapExpiredLeasesHonorsTTLAndRestoresPrevious(t *testing.T) {
 	if len(active) != 1 || active[0].ID != g2.LeaseID {
 		t.Fatalf("expected only TTL=0 lease %s still active, got %+v", g2.LeaseID, active)
 	}
-	ds := eng.DesiredState("svr6800k")
+	ds := eng.DesiredState("node-cuda")
 	if len(ds.Instances) != 1 || ds.Instances[0].Recipe != "qwen4-v100-fnfl" {
 		t.Fatalf("expected qwen4-v100-fnfl restored after TTL expiry, got %+v", ds.Instances)
 	}

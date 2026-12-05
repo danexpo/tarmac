@@ -52,8 +52,8 @@ func newTestServer(t *testing.T, upstreamURL string) (*Server, *scheduler.Engine
 	now := time.Now()
 	st := scheduler.NewFleetState(now)
 	st.Models = cfg.Models
-	st.Nodes["svr6800k"] = &types.NodeState{
-		ID: "svr6800k", Health: types.NodeHealthy, LastHeartbeat: now,
+	st.Nodes["node-cuda"] = &types.NodeState{
+		ID: "node-cuda", Health: types.NodeHealthy, LastHeartbeat: now,
 		AvailableRecipes: map[string]types.RecipeSpec{
 			"qwen4-v100": {
 				Name:         "qwen4-v100",
@@ -65,7 +65,7 @@ func newTestServer(t *testing.T, upstreamURL string) (*Server, *scheduler.Engine
 		},
 		Instances: map[string]*types.InstanceState{
 			"inst_v100": {
-				ID: "inst_v100", NodeID: "svr6800k", Recipe: "qwen4-v100", Model: "qwen4",
+				ID: "inst_v100", NodeID: "node-cuda", Recipe: "qwen4-v100", Model: "qwen4",
 				Status: types.InstanceReady, SlotsTotal: 4, InteractiveReservedSlots: 1, LastUsed: now,
 			},
 		},
@@ -116,7 +116,7 @@ func TestControlPlaneAuthCompatAndBudget(t *testing.T) {
 
 	// 4) Admin drain + undrain works cleanly.
 	rec4 := httptest.NewRecorder()
-	req4 := httptest.NewRequest(http.MethodPost, "/v1/tarmac/nodes/svr6800k/drain", nil)
+	req4 := httptest.NewRequest(http.MethodPost, "/v1/tarmac/nodes/node-cuda/drain", nil)
 	req4.Header.Set("Authorization", "Bearer sk-admin")
 	h.ServeHTTP(rec4, req4)
 	if rec4.Code != http.StatusOK {
@@ -132,7 +132,7 @@ func TestControlPlaneAuthCompatAndBudget(t *testing.T) {
 	}
 
 	rec6 := httptest.NewRecorder()
-	req6 := httptest.NewRequest(http.MethodPost, "/v1/tarmac/nodes/svr6800k/undrain", nil)
+	req6 := httptest.NewRequest(http.MethodPost, "/v1/tarmac/nodes/node-cuda/undrain", nil)
 	req6.Header.Set("Authorization", "Bearer sk-admin")
 	h.ServeHTTP(rec6, req6)
 	if rec6.Code != http.StatusOK {

@@ -113,8 +113,8 @@ protocol: { adapter: llm-api }
 	now := time.Date(2026, 12, 4, 21, 0, 0, 0, time.UTC)
 	st := scheduler.NewFleetState(now)
 	st.Models = cfg.Models
-	st.Nodes["5900xoma"] = &types.NodeState{
-		ID:            "5900xoma",
+	st.Nodes["node-rocm"] = &types.NodeState{
+		ID:            "node-rocm",
 		Health:        types.NodeHealthy,
 		LastHeartbeat: now,
 		Host:          types.HostState{RAMTotalGB: 128, RAMAvailGB: 96, RAMHeadroomGB: 8},

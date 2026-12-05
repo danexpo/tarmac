@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-04  
 **Version:** v0.2 (revised after architectural review)  
-**Target:** Local-first heterogeneous GPU fleet router, scheduler, and resource coordinator. Built as a standalone, open-source-ready Go binary (`/home/danexpo/Work/tarmac`), with personal fleet configs kept separately under `/home/danexpo/Work/localai/tarmac/`.
+**Target:** Local-first heterogeneous GPU fleet router, scheduler, and resource coordinator. Built as a standalone, open-source Go binary, keeping deployment-specific fleet configs and secrets separate from the repository.
 
 ---
 
@@ -202,8 +202,8 @@ requires:
   min_free_vram_gb: 15
   ram_gb: 4                        # 100% VRAM-resident (~11 GiB/card), no 20B RAM engram
   files:
-    - "/home/danexpo/Work/localai/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
-    - "/home/danexpo/Work/localai/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+    - "/srv/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    - "/srv/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
 priors:
   cold_load_s: 8
   prefill_tps: 1884                # 1,821-1,884 t/s across 3K-20K ctx
@@ -211,9 +211,9 @@ priors:
 lifecycle:
   driver: systemd-scope            # systemd-scope | systemd-unit | external
   command:
-    - "/home/danexpo/Work/localai/engines/fnfl-qwen4/build-fnfl-hip/bin/llama-server"
+    - "/opt/engines/chinook/bin/llama-server"
     - "-m"
-    - "/home/danexpo/Work/localai/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    - "/srv/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
     - "-c"
     - "32768"
     - "-np"
@@ -238,7 +238,7 @@ protocol:
   adapter: llm-api                 # llm-api | http-passthrough
   upstream: "http://127.0.0.1:${PORT}"
 ```
-*(Longer-context PC fallback `qwen4-pc-q4` keeps the stock `llama.cpp` `serve.sh qwen4` recipe at 131K ctx + vision, 24 GB RAM, ~75 t/s decode, `llamacpp` telemetry adapter — see [FNFL-HIP-RECIPE.md](/home/danexpo/Work/localai/notes/2026-12-research/fleet-router/FNFL-HIP-RECIPE.md) for full HIP benchmark details.)*
+*(Longer-context fallback `qwen4-pc-q4` keeps the stock `llama.cpp` recipe at 131K ctx + vision, 24 GB RAM, ~75–81 t/s decode, `llamacpp` telemetry adapter — see `examples/recipes/` for sample recipes.)*
 
 *(Note on `comfyui`: uses `telemetry.adapter: comfyui-queue` polling ComfyUI's `/queue` endpoint so an idle browser WebSocket doesn't falsely pin the GPU, while a WebSocket upgrade still triggers cold startup.)*
 
@@ -312,9 +312,9 @@ $$\text{Score}(c) = \text{ETA}(c) + \text{EvictCost}(c) - \text{QualityBonus}(c)
 - **Non-preemptible once granted**; priority orders only the acquisition queue.
 - **CLI (local scope liveness):**
   ```bash
-  tarmac lease --node 5900xoma --all-gpus --for eval -- ./eval/run.sh
-  tarmac lease --node 5900xoma --gpu-count 1 --ram 16G --for artgen -- ./bin/artgen ...
-  tarmac lease --node 5900xoma --gpu 0000:0c:00.0 --for bench -- ./bench.sh
+  tarmac lease --node node-rocm --all-gpus --for eval -- ./eval/run.sh
+  tarmac lease --node node-rocm --gpu-count 1 --ram 16G --for artgen -- ./bin/artgen ...
+  tarmac lease --node node-rocm --gpu 0000:0c:00.0 --for bench -- ./bench.sh
   ```
   The local agent runs the command inside `tarmac-lease-<id>.scope` with mapped `ROCR_VISIBLE_DEVICES` / `CUDA_VISIBLE_DEVICES` and releases only when the scope exits **and** VRAM drops.
 - **Programmatic API** (`POST /v1/tarmac/leases`, `DELETE /v1/tarmac/leases/<id>`): Allows `clipd.py` (and `eval/run.sh` scripts) to acquire/release GPUs cleanly without SSH or `systemctl stop` hacks. Optional `restore_previous: true` re-warms previously resident recipes when the lease ends (replacing `router-warm.sh`).
@@ -329,14 +329,14 @@ Supported directly on `:8090` so existing tooling works unmodified during and af
 - **Data Plane:** `/v1/chat/completions`, `/v1/responses` (stateless), `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models` (advertises guaranteed envelopes), `/upstream/<service>/*`.
 - **Control Plane (admin key):** `/v1/tarmac/status`, `/v1/tarmac/budget`, `/v1/tarmac/explain/<req-id>`, `/v1/tarmac/leases`, `/v1/tarmac/pins`, `/v1/tarmac/nodes/<id>/drain`, `/v1/tarmac/reload`.
 - **Stats Plane:** `GET /api/stats` JSON (compatible with existing `monitor.py` / Omarchy bar).
-- **CLI Helper:** `tarmac env claude --model <id>` prints the exact `CLAUDE_CODE_MAX_CONTEXT_TOKENS` / `AUTO_COMPACT_WINDOW` / `MAX_OUTPUT_TOKENS` derived from the model's guaranteed envelope (eliminating hardcoded `if [ "$model" = ... ]` tables in [claude-router](/home/danexpo/Work/localai/bin/claude-router)).
+- **CLI Helper:** `tarmac env claude --model <id>` prints the exact `CLAUDE_CODE_MAX_CONTEXT_TOKENS` / `AUTO_COMPACT_WINDOW` / `MAX_OUTPUT_TOKENS` derived from the model's guaranteed envelope (eliminating hardcoded per-model shell wrapper tables).
 
 ---
 
 ## 7. Phased Implementation & Zero-Downtime Migration
 
 ### Milestone 0 — Repo Scaffold & Pure Scheduler Simulator
-- Initialize standalone repo `/home/danexpo/Work/tarmac` with Go (`mise.toml`).
+- Initialize standalone Go repository (`mise.toml`).
 - Implement pure-function `internal/scheduler` (`Decide(FleetState, Request) -> Plan`) with serialized reservations, LRU slot/KV modeling, concurrency-bucketed EWMAs, cache-value eviction decay, hysteresis, and global priority queue.
 - Table-driven deterministic test suite proving all 6 core scenarios:
   1. `qwen4` during V100 `clipd` lease → immediate PC spillover + free-capacity warmup → Turn 3 migration.
@@ -347,14 +347,14 @@ Supported directly on `:8090` so existing tooling works unmodified during and af
   6. 8-worker simultaneous stampede → singleflight warmup + zero double-booking.
 
 ### Milestone 1 — Pure Router & Proxy over `external` Backends (Retires `xs-balance.py`)
-- Build `tarmac coordinator` + `external` backend adapter (polling `llama-swap` on PC and `fnfl-qwen4` / `sfnx-flash` on `svr6800k`).
+- Build `tarmac coordinator` + `external` backend adapter (polling existing bare-metal engines across nodes).
 - Implement OpenAI + Anthropic native streaming passthrough, `/v1/messages/count_tokens`, SSE keepalives, disconnect cancellation, first-byte failover, `llama-swap` compat endpoints, `/v1/tarmac/budget`, `tarmac status`, `tarmac explain`, config hot-reload, and persisted sticky table.
 - **Validation:** Shadow on `:8092` alongside `llama-swap`, verify with Pi, T3, `claude-router`, and `pi_wave.py` with **zero lifecycle risk**. Retires `xs-balance.py`.
 
 ### Milestone 2 — Node Agent, Desired-State Lifecycle & Leases (Full Cutover)
 - Build `tarmac agent`: DRM sysfs + NVML GPU telemetry (PCI/UUID keyed), `/proc/meminfo`, `systemd-scope` + `systemd-unit` drivers, `llamacpp` + `json-metrics` + `comfyui-queue` telemetry adapters, desired-state reconciliation, local-scope `tarmac lease` + programmatic lease API, and `/api/stats` export.
-- Convert `clipd.py` to a programmatic lease client; strip `systemd Conflicts=` / `ExecStopPost` hacks on `svr6800k`.
-- **Cutover:** Deploy `tarmac agent` on `5900xOMA` and `svr6800k`, switch coordinator to `:8090`, rotate keys, retire `llama-swap`, `launch-box-*.py`, and `ai-status`.
+- Convert batch/GPU helper services to programmatic lease clients, eliminating brittle `systemd Conflicts=` hacks.
+- **Cutover:** Deploy `tarmac agent` across all GPU nodes, rotate API keys, and retire legacy single-node routers.
 
 ### Milestone 3 — Open-Source & v2 Polish
 - `vllm` & `ollama` telemetry adapters, `docker` & `process` (macOS) lifecycle drivers.

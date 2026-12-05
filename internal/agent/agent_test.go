@@ -123,7 +123,7 @@ protocol: { adapter: llm-api, upstream: "%s" }
 
 	var err error
 	ag, err = New(Config{
-		NodeID:            "5900xoma",
+		NodeID:            "node-rocm",
 		CoordinatorURL:    coordSrv.URL,
 		ClusterSecret:     clusterSecret,
 		DataAddr:          agentSrv.URL,
@@ -145,7 +145,7 @@ protocol: { adapter: llm-api, upstream: "%s" }
 	defer cancel()
 	go ag.Run(ctx)
 
-	// Wait for agent to register 5900xoma as healthy with 1 GPU.
+	// Wait for agent to register node-rocm as healthy with 1 GPU.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		snap := eng.StatusSnapshot()
@@ -174,7 +174,7 @@ protocol: { adapter: llm-api, upstream: "%s" }
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "agent-proxied-ok") {
 		t.Fatalf("expected 200 agent-proxied-ok after cold start via agent, got %d: %s", resp.StatusCode, string(body))
 	}
-	if resp.Header.Get("X-Tarmac-Node") != "5900xoma" || resp.Header.Get("X-Tarmac-Recipe") != "qwen35-9b-pc" {
+	if resp.Header.Get("X-Tarmac-Node") != "node-rocm" || resp.Header.Get("X-Tarmac-Recipe") != "qwen35-9b-pc" {
 		t.Fatalf("unexpected headers: node=%q recipe=%q", resp.Header.Get("X-Tarmac-Node"), resp.Header.Get("X-Tarmac-Recipe"))
 	}
 }

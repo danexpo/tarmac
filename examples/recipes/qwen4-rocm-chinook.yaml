@@ -1,0 +1,58 @@
+# Example: On-demand systemd-scope recipe for 2x AMD RX 6900 XT (ROCm HIP / Chinook)
+recipe: qwen4-rocm-chinook
+model: qwen4
+capabilities:
+  context: 49152
+  max_pool_context: 49152
+  vision: true
+  tools: true
+  slots: 2
+  interactive_reserved_slots: 1
+requires:
+  devices: ["0000:0c:00.0", "0000:0f:00.0"]
+  backend: rocm
+  min_free_vram_gb: 15
+  ram_gb: 12
+  files:
+    - "/opt/engines/chinook/bin/llama-server"
+    - "/srv/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    - "/srv/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+    - "/srv/models/qwen4-35b-a3b/mmproj-BF16.gguf"
+priors:
+  cold_load_s: 8
+  prefill_tps: 2900
+  decode_tps: 220
+lifecycle:
+  driver: systemd-scope
+  command:
+    - "/opt/engines/chinook/bin/llama-server"
+    - "-m"
+    - "/srv/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    - "--mmproj"
+    - "/srv/models/qwen4-35b-a3b/mmproj-BF16.gguf"
+    - "--fnfl-vision-host"
+    - "-c"
+    - "49152"
+    - "-np"
+    - "2"
+    - "--jinja"
+    - "--slots"
+    - "--metrics"
+    - "--host"
+    - "127.0.0.1"
+    - "--port"
+    - "${PORT}"
+  env:
+    HSA_ENABLE_SDMA: "0"
+    HSA_USERPTR_FOR_PAGED_MEM: "0"
+  systemd_props: ["MemoryMax=24G", "MemorySwapMax=0"]
+  startup_retries: 1
+  health_url: "http://127.0.0.1:${PORT}/health"
+  health_timeout_s: 90
+telemetry:
+  adapter: llamacpp
+  url: "http://127.0.0.1:${PORT}/metrics"
+  slots_url: "http://127.0.0.1:${PORT}/slots"
+protocol:
+  adapter: llm-api
+  upstream: "http://127.0.0.1:${PORT}"

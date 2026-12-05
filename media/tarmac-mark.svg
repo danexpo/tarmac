@@ -1,0 +1,16 @@
+<svg viewBox="0 0 240 240" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <clipPath id="tarmacClip">
+      <circle cx="120" cy="120" r="100"/>
+    </clipPath>
+  </defs>
+  <circle cx="120" cy="120" r="108" fill="#181D26" stroke="#EDE7DA" stroke-width="3"/>
+  <circle cx="120" cy="120" r="100" fill="#13171F" stroke="#303B4A" stroke-width="1.5"/>
+  <g clip-path="url(#tarmacClip)">
+    <path d="M 12 74 C 72 74, 108 74, 138 96 C 164 114, 188 114, 228 114" stroke="#7FA3C4" stroke-width="8" stroke-linecap="round"/>
+    <path d="M 12 120 L 228 120" stroke="#D95B32" stroke-width="10.5" stroke-linecap="round"/>
+    <path d="M 12 166 C 72 166, 108 166, 138 144 C 164 126, 188 126, 228 126" stroke="#5FA8A0" stroke-width="7.5" stroke-linecap="round"/>
+    <circle cx="94" cy="120" r="11" fill="#EDE7DA"/>
+    <circle cx="94" cy="120" r="5" fill="#13171F"/>
+  </g>
+</svg>

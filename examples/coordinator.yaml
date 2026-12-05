@@ -1,0 +1,50 @@
+# Example Tarmac Coordinator configuration
+# Copy to /etc/tarmac/coordinator.yaml (or ~/tarmac/coordinator.yaml) and generate 0600 key files in ./secrets/.
+listen: "0.0.0.0:8092"
+stats_listen: "0.0.0.0:8099" # Embedded live web dashboard at / and /api/dashboard + /api/stats
+cluster_secret_file: "./secrets/cluster.key"
+state_dir: "./state"
+
+api_keys:
+  - name: admin
+    key_file: "./secrets/admin.key"
+    scope: admin
+    default_priority: interactive
+    max_priority: interactive
+    allow_pin: true
+    allowed_models: ["*"]
+    allowed_services: ["*"]
+  - name: webui
+    key_file: "./secrets/webui.key"
+    scope: data
+    default_priority: interactive
+    max_priority: interactive
+    allowed_models: ["*"]
+    allowed_services: ["comfyui"]
+  - name: coding-agents
+    key_file: "./secrets/agents.key"
+    scope: data
+    default_priority: agent
+    max_priority: agent
+    allow_pin: true
+    allowed_models: ["*"]
+
+scheduler:
+  global_idle_ttl_s: 1800
+  speculative_warmup: true
+  warmup_cooldown_s: 180
+  warmup_unused_ttl_s: 300
+  sticky_hysteresis_pct: 20
+  sticky_hysteresis_s: 5.0
+  send_loading_state: true
+
+models:
+  qwen4:
+    display_name: "Qwen4 35B-A3B"
+    listed: true
+    guaranteed: { context: 131072, vision: true, tools: true }
+    quality_order: ["qwen4-cuda", "qwen4-rocm-chinook", "qwen4-arc-vulkan"]
+    aliases:
+      qwen4-cuda:  { pin_recipe: "qwen4-cuda",         context_override: 262144 }
+      qwen4-rocm:  { pin_recipe: "qwen4-rocm-chinook", context_override: 49152 }
+      qwen4-arc:   { pin_recipe: "qwen4-arc-vulkan",   context_override: 65536 }

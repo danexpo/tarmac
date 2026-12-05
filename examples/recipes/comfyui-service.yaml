@@ -1,0 +1,30 @@
+# Example: Non-LLM GPU service (ComfyUI) exposed at /upstream/comfyui/* (HTTP + WebSocket)
+recipe: comfyui-pc
+service: comfyui
+capabilities:
+  slots: 1
+requires:
+  gpu_count: 1
+  backend: rocm
+  min_free_vram_gb: 12
+  ram_gb: 16
+priors:
+  cold_load_s: 15
+lifecycle:
+  driver: systemd-scope
+  command:
+    - "/opt/comfyui/.venv/bin/python"
+    - "/opt/comfyui/main.py"
+    - "--listen"
+    - "127.0.0.1"
+    - "--port"
+    - "${PORT}"
+  systemd_props: ["MemoryMax=24G", "MemorySwapMax=0"]
+  health_url: "http://127.0.0.1:${PORT}/system_stats"
+  health_timeout_s: 60
+telemetry:
+  adapter: comfyui-queue
+  url: "http://127.0.0.1:${PORT}/queue"
+protocol:
+  adapter: http-passthrough
+  upstream: "http://127.0.0.1:${PORT}"
