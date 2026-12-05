@@ -297,6 +297,7 @@ type LeaseState struct {
 	AllocatedRAMGB  float64       `json:"allocated_ram_gb"`
 	Active          bool          `json:"active"`
 	EstRemaining    time.Duration `json:"est_remaining"`
+	ExpiresAt       time.Time     `json:"expires_at,omitempty"`
 	RestorePrevious bool          `json:"restore_previous"`
 }
 

@@ -135,3 +135,59 @@ func TestReapIdleRespectsPinnedAndWarmupUnusedTTL(t *testing.T) {
 		t.Fatalf("expected only non-pinned PC instance reaped, got %v", reaped)
 	}
 }
+
+func TestReapExpiredLeasesHonorsTTLAndRestoresPrevious(t *testing.T) {
+	now := time.Date(2026, 12, 4, 22, 50, 0, 0, time.UTC)
+	st := makeDanFleet(now)
+	eng := NewEngine(st, DefaultPolicy())
+
+	// Seed a warm instance on svr6800k so RestorePrevious has something to restore.
+	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID: "svr6800k",
+		GPUs:   st.Nodes["svr6800k"].GPUs,
+		ObservedInstances: []types.ObservedInstance{
+			{
+				InstanceID: "inst_v100", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
+				Status: types.InstanceReady, GPUs: []string{"0000:01:00.0", "0000:02:00.0"},
+			},
+		},
+	})
+
+	// Lease 1: standalone with 60s TTL + RestorePrevious on svr6800k.
+	g1, err := eng.RequestLease(LeaseRequest{
+		NodeID: "svr6800k", Owner: "dan", Purpose: "manual-test",
+		AllGPUs: true, TTLSeconds: 60, RestorePrevious: true,
+	})
+	if err != nil {
+		t.Fatalf("RequestLease g1 failed: %v", err)
+	}
+	// Lease 2: command-scoped with TTL=0 (never auto-expires) on 5900xoma.
+	g2, err := eng.RequestLease(LeaseRequest{
+		NodeID: "5900xoma", Owner: "dan", Purpose: "long-eval",
+		GPUCount: 1, TTLSeconds: 0,
+	})
+	if err != nil {
+		t.Fatalf("RequestLease g2 failed: %v", err)
+	}
+
+	// At +30s neither should expire.
+	eng.SetNow(now.Add(30 * time.Second))
+	if exp := eng.ReapExpiredLeases(); len(exp) != 0 {
+		t.Fatalf("expected 0 expired at +30s, got %v", exp)
+	}
+
+	// At +65s, g1 MUST expire and restore qwen4-v100-fnfl; g2 (TTL=0) MUST remain active!
+	eng.SetNow(now.Add(65 * time.Second))
+	exp := eng.ReapExpiredLeases()
+	if len(exp) != 1 || exp[0] != g1.LeaseID {
+		t.Fatalf("expected only %s expired at +65s, got %v", g1.LeaseID, exp)
+	}
+	active := eng.ListLeases()
+	if len(active) != 1 || active[0].ID != g2.LeaseID {
+		t.Fatalf("expected only TTL=0 lease %s still active, got %+v", g2.LeaseID, active)
+	}
+	ds := eng.DesiredState("svr6800k")
+	if len(ds.Instances) != 1 || ds.Instances[0].Recipe != "qwen4-v100-fnfl" {
+		t.Fatalf("expected qwen4-v100-fnfl restored after TTL expiry, got %+v", ds.Instances)
+	}
+}

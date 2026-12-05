@@ -276,7 +276,7 @@ func runLease(args []string) error {
 	gpuCount := fs.Int("gpu-count", 0, "number of GPUs to lease")
 	gpuPCI := fs.String("gpu", "", "comma-separated explicit GPU PCI addresses")
 	ramGB := fs.Float64("ram", 0, "host RAM to reserve in GB")
-	ttlS := fs.Int("ttl", 3600, "estimated TTL in seconds")
+	ttlS := fs.Int("ttl", -1, "auto-expiry TTL in seconds (default: 0 for command-scoped, 3600 for standalone)")
 	restore := fs.Bool("restore", false, "re-warm previously resident models after release")
 	useScope := fs.Bool("scope", false, "run command inside a local systemd user scope (tarmac-lease-<id>.scope)")
 	if err := fs.Parse(flagArgs); err != nil {
@@ -284,6 +284,14 @@ func runLease(args []string) error {
 	}
 	if len(cmdArgs) == 0 && fs.NArg() > 0 {
 		cmdArgs = fs.Args()
+	}
+	effectiveTTL := *ttlS
+	if effectiveTTL < 0 {
+		if len(cmdArgs) == 0 {
+			effectiveTTL = 3600 // standalone leases auto-expire after 1h unless --ttl overrides
+		} else {
+			effectiveTTL = 0 // command-scoped leases live until command exits
+		}
 	}
 	if *nodeID == "" {
 		h, _ := os.Hostname()
@@ -312,7 +320,7 @@ func runLease(args []string) error {
 		GPUCount:        *gpuCount,
 		GPUs:            explicitGPUs,
 		RAMGB:           *ramGB,
-		TTLSeconds:      *ttlS,
+		TTLSeconds:      effectiveTTL,
 		RestorePrevious: *restore,
 	}, &grant)
 	if err != nil {
@@ -414,5 +422,48 @@ func runLease(args []string) error {
 		}
 		return err
 	}
+	return nil
+}
+
+func runUnlease(args []string) error {
+	fs := flag.NewFlagSet("unlease", flag.ContinueOnError)
+	u := fs.String("url", "", "coordinator URL")
+	kf := fs.String("key-file", "", "admin API key file")
+	all := fs.Bool("all", false, "release all active leases")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	c, err := newCLIClient(*u, *kf)
+	if err != nil {
+		return err
+	}
+	if *all {
+		var resp struct {
+			Leases []types.LeaseState `json:"leases"`
+		}
+		if err := c.doJSON(http.MethodGet, "/v1/tarmac/leases", nil, &resp); err != nil {
+			return err
+		}
+		if len(resp.Leases) == 0 {
+			fmt.Println("no active leases")
+			return nil
+		}
+		for _, l := range resp.Leases {
+			if err := c.doJSON(http.MethodDelete, "/v1/tarmac/leases/"+l.ID, nil, nil); err != nil {
+				return err
+			}
+			fmt.Printf("released %s (%s on %s)\n", l.ID, l.Purpose, l.NodeID)
+		}
+		return nil
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: tarmac unlease <lease-id> | tarmac unlease --all")
+	}
+	id := fs.Arg(0)
+	var out map[string]any
+	if err := c.doJSON(http.MethodDelete, "/v1/tarmac/leases/"+id, nil, &out); err != nil {
+		return err
+	}
+	fmt.Printf("released %s\n", id)
 	return nil
 }

@@ -549,6 +549,10 @@ func (e *Engine) RequestLease(req LeaseRequest) (LeaseGrant, error) {
 	}
 
 	estRem := time.Duration(req.TTLSeconds) * time.Second
+	var expiresAt time.Time
+	if req.TTLSeconds > 0 {
+		expiresAt = e.state.Now.Add(estRem)
+	}
 	node.Leases[leaseID] = &types.LeaseState{
 		ID:              leaseID,
 		NodeID:          req.NodeID,
@@ -558,6 +562,7 @@ func (e *Engine) RequestLease(req LeaseRequest) (LeaseGrant, error) {
 		AllocatedRAMGB:  req.RAMGB,
 		Active:          true,
 		EstRemaining:    estRem,
+		ExpiresAt:       expiresAt,
 		RestorePrevious: req.RestorePrevious,
 	}
 	nd.leases[leaseID] = types.DesiredLease{
@@ -592,7 +597,10 @@ func (e *Engine) ReleaseLeaseByID(leaseID string) (restored []string, err error)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.tickNowLocked()
+	return e.releaseLeaseLocked(leaseID)
+}
 
+func (e *Engine) releaseLeaseLocked(leaseID string) (restored []string, err error) {
 	var targetNodeID string
 	for nid, n := range e.state.Nodes {
 		if _, ok := n.Leases[leaseID]; ok {
@@ -633,6 +641,30 @@ func (e *Engine) ReleaseLeaseByID(leaseID string) (restored []string, err error)
 	e.drainQueueLocked()
 	sort.Strings(restored)
 	return restored, nil
+}
+
+// ReapExpiredLeases releases any active standalone leases whose ExpiresAt has passed.
+func (e *Engine) ReapExpiredLeases() (expired []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.tickNowLocked()
+	now := e.state.Now
+
+	var toExpire []string
+	for _, n := range e.state.Nodes {
+		for id, l := range n.Leases {
+			if l.Active && !l.ExpiresAt.IsZero() && !now.Before(l.ExpiresAt) {
+				toExpire = append(toExpire, id)
+			}
+		}
+	}
+	sort.Strings(toExpire)
+	for _, id := range toExpire {
+		if _, err := e.releaseLeaseLocked(id); err == nil {
+			expired = append(expired, id)
+		}
+	}
+	return expired
 }
 
 // ListLeases returns all active leases across all nodes.

@@ -31,6 +31,8 @@ func main() {
 		err = runAgent(os.Args[2:])
 	case "lease":
 		err = runLease(os.Args[2:])
+	case "unlease":
+		err = runUnlease(os.Args[2:])
 	case "leases":
 		err = runLeases(os.Args[2:])
 	case "status":
@@ -111,7 +113,8 @@ Usage:
   tarmac status      [--url URL] [--key-file PATH] [--json]
   tarmac explain     <req-id> [--url URL] [--key-file PATH] [--json]
   tarmac budget      --model <id> [--priority batch|agent|interactive]
-  tarmac lease       --node <id> [--all-gpus | --gpu-count N | --gpu PCI] [--for label] [--restore] [--scope] -- <cmd...>
+  tarmac lease       --node <id> [--all-gpus | --gpu-count N | --gpu PCI] [--for label] [--ttl S] [--restore] [--scope] [-- <cmd...>]
+  tarmac unlease     <lease-id> | --all [--url URL] [--key-file PATH]
   tarmac leases      [--url URL] [--key-file PATH]
   tarmac pin         <model> <recipe|@node|recipe@node>
   tarmac unpin       <model>

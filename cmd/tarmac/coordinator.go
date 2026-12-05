@@ -180,6 +180,9 @@ func (a *coordinatorApp) runHousekeeping(ctx context.Context) {
 					a.logger.Printf("reaped idle instances: %v", reaped)
 				}
 			}
+			if expired := a.engine.ReapExpiredLeases(); len(expired) > 0 {
+				a.logger.Printf("expired standalone leases: %v", expired)
+			}
 			a.engine.SweepStaleAgents(telemetry.DefaultSuspectAfter, telemetry.DefaultOfflineAfter)
 		}
 	}
