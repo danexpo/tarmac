@@ -783,3 +783,120 @@ func clone(m map[string]types.RecipeSpec) map[string]types.RecipeSpec {
 	}
 	return out
 }
+
+func TestFallbackModelsValid(t *testing.T) {
+	yml := strings.Replace(designConfig, `    quality_order: ["deepseek-pc-xs"]`,
+		`    quality_order: ["deepseek-pc-xs"]
+    fallback_models: ["qwen4", "flash-next"]`, 1)
+	yml = strings.Replace(yml, `    quality_order: ["flash-next-v100"]`,
+		`    quality_order: ["flash-next-v100"]
+    fallback_models: ["qwen4-35b-a3b"]`, 1)
+	cfg := mustParse(t, yml)
+	got := cfg.Models["deepseek-v4.1-flash-1017"].FallbackModels
+	if len(got) != 2 || got[0] != "qwen4" || got[1] != "flash-next" {
+		t.Fatalf("deepseek fallback_models = %v", got)
+	}
+	if fb := cfg.Models["qwen3.8-flash-next"].FallbackModels; len(fb) != 1 || fb[0] != "qwen4-35b-a3b" {
+		t.Fatalf("flash-next fallback_models = %v", fb)
+	}
+	if len(cfg.Models["qwen4"].FallbackModels) != 0 {
+		t.Fatal("qwen4 should have no fallbacks")
+	}
+}
+
+func TestFallbackModelsErrors(t *testing.T) {
+	addFallback := func(s, quality, fallbacks string) string {
+		return strings.Replace(s, "    quality_order: "+quality,
+			"    quality_order: "+quality+"\n    fallback_models: "+fallbacks, 1)
+	}
+	const qwenQ = `["qwen4-v100-fnfl", "qwen4-pc-fnfl", "qwen4-pc-q4"]`
+	const dsQ = `["deepseek-pc-xs"]`
+	const flashQ = `["flash-next-v100"]`
+	cases := []struct {
+		name    string
+		yml     string
+		wantErr string
+	}{
+		{"unknown fallback", addFallback(designConfig, qwenQ, `["nope"]`), `fallback_models entry "nope" is not a defined model or alias`},
+		{"self reference", addFallback(designConfig, qwenQ, `["qwen4"]`), "refers to the model itself"},
+		{"self alias reference", addFallback(designConfig, qwenQ, `["qwen4-v100"]`), "refers to the model itself"},
+		{"duplicate entry", addFallback(designConfig, qwenQ, `["deepseek", "deepseek"]`), `lists "deepseek" twice`},
+		{"empty entry", addFallback(designConfig, qwenQ, `[""]`), "invalid entry"},
+		{"direct cycle", addFallback(addFallback(designConfig, qwenQ, `["deepseek"]`), dsQ, `["qwen4-v100"]`),
+			"cycle detected: deepseek-v4.1-flash-1017 -> qwen4 -> deepseek-v4.1-flash-1017"},
+		{"transitive cycle", addFallback(addFallback(addFallback(designConfig, qwenQ, `["xs-box"]`), dsQ, `["flash-next"]`), flashQ, `["qwen4"]`),
+			"cycle detected"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.yml == designConfig {
+				t.Fatal("mutation did not change the config")
+			}
+			_, err := ParseCoordinatorConfig([]byte(tc.yml), setup(t))
+			if err == nil {
+				t.Fatalf("expected error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRateLimitParsing(t *testing.T) {
+	yml := strings.Replace(designConfig, `    allowed_models: ["qwen4", "inkling-2-mini", "deepseek-v4.1-flash-1017"]`,
+		`    allowed_models: ["qwen4", "inkling-2-mini", "deepseek-v4.1-flash-1017"]
+    rate_limit:
+      requests_per_minute: 30
+      tokens_per_minute: 50000
+      daily_tokens: 2000000`, 1)
+	cfg := mustParse(t, yml)
+	var swarm *APIKeySpec
+	for i := range cfg.APIKeys {
+		if cfg.APIKeys[i].Name == "swarm-workers" {
+			swarm = &cfg.APIKeys[i]
+		} else if cfg.APIKeys[i].RateLimit != nil {
+			t.Errorf("key %s should have no rate_limit", cfg.APIKeys[i].Name)
+		}
+	}
+	want := RateLimitSpec{RequestsPerMinute: 30, TokensPerMinute: 50000, DailyTokens: 2000000}
+	if swarm == nil || swarm.RateLimit == nil || *swarm.RateLimit != want {
+		t.Fatalf("swarm rate_limit = %+v", swarm)
+	}
+	if !swarm.RateLimit.Enabled() {
+		t.Error("expected Enabled")
+	}
+	if (&RateLimitSpec{}).Enabled() || (*RateLimitSpec)(nil).Enabled() {
+		t.Error("zero/nil spec must be disabled")
+	}
+
+	// Partial block: omitted fields stay zero (unlimited).
+	partial := strings.Replace(designConfig, `    allowed_services: ["comfyui", "clipbox"]`,
+		`    allowed_services: ["comfyui", "clipbox"]
+    rate_limit: { daily_tokens: 1000 }`, 1)
+	cfg = mustParse(t, partial)
+	if rl := cfg.APIKeys[0].RateLimit; rl == nil || rl.DailyTokens != 1000 || rl.RequestsPerMinute != 0 || rl.TokensPerMinute != 0 {
+		t.Fatalf("partial rate_limit = %+v", rl)
+	}
+}
+
+func TestRateLimitRejectsNegative(t *testing.T) {
+	for _, field := range []string{"requests_per_minute", "tokens_per_minute", "daily_tokens"} {
+		t.Run(field, func(t *testing.T) {
+			yml := strings.Replace(designConfig, `    allowed_services: ["comfyui", "clipbox"]`,
+				`    allowed_services: ["comfyui", "clipbox"]
+    rate_limit: { `+field+`: -1 }`, 1)
+			_, err := ParseCoordinatorConfig([]byte(yml), setup(t))
+			if err == nil || !strings.Contains(err.Error(), "api_keys[open-webui]: rate_limit."+field+" must be >= 0") {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+	// Unknown rate_limit keys fail loudly like the rest of the file.
+	yml := strings.Replace(designConfig, `    allowed_services: ["comfyui", "clipbox"]`,
+		`    allowed_services: ["comfyui", "clipbox"]
+    rate_limit: { rpm: 5 }`, 1)
+	if _, err := ParseCoordinatorConfig([]byte(yml), setup(t)); err == nil || !strings.Contains(err.Error(), "rpm") {
+		t.Fatalf("expected unknown-field error, got %v", err)
+	}
+}

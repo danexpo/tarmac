@@ -8,7 +8,7 @@ import (
 	"github.com/danexpo/tarmac/internal/config"
 )
 
-var version = "0.2.0-dev"
+var version = "0.3.0-dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -43,6 +43,12 @@ func main() {
 		err = runExplain(os.Args[2:])
 	case "budget":
 		err = runBudget(os.Args[2:])
+	case "bench":
+		err = runBench(os.Args[2:])
+	case "discover":
+		err = runDiscover(os.Args[2:])
+	case "join":
+		err = runJoin(os.Args[2:])
 	case "pin":
 		err = runPin(os.Args[2:], false)
 	case "unpin":
@@ -109,10 +115,13 @@ func printUsage() {
 
 Usage:
   tarmac init        [--dir ./tarmac-config] [--mode single|coordinator|agent] [--node <id>] [--coordinator-url URL] [--force]
+  tarmac discover    [--timeout 3s] [--fingerprint HEX] [--json]
+  tarmac join        --mint [--ttl 10m] [--uses 1]  |  --token <tok> [--coordinator URL] [--dir ./tarmac-agent] [--node <id>]
   tarmac up          --config <coordinator.yaml> --recipes <dir> [--node <id>]
   tarmac coordinator --config <coordinator.yaml> [--recipes <dir>]
   tarmac agent       --node <id> --coordinator <url> --cluster-key <file> --recipes <dir>
   tarmac validate    --config <coordinator.yaml> [--recipes <dir>]
+  tarmac bench       --model <id> [--recipe NAME] [--node ID] [--prompt-tokens 2048] [--output-tokens 128] [--runs 2] [--concurrency 1] [--write-priors DIR] [--json]
   tarmac status      [--url URL] [--key-file PATH] [--json]
   tarmac explain     <req-id> [--url URL] [--key-file PATH] [--json]
   tarmac budget      --model <id> [--priority batch|agent|interactive]

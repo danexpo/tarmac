@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/danexpo/tarmac/internal/config"
@@ -27,6 +28,16 @@ import (
 const (
 	defaultMaxBodyBytes   = 64 << 20 // 64 MiB (accommodates multi-image vision payloads)
 	defaultQuarantineTime = 30 * time.Second
+	// maxFallbackModels bounds how many fallback models one request may cascade through.
+	maxFallbackModels = 8
+)
+
+// Response headers describing fallback cascading and per-key rate limits.
+const (
+	HeaderFallbackFrom             = "X-Tarmac-Fallback-From"
+	HeaderModel                    = "X-Tarmac-Model"
+	HeaderRateLimitRemainingReqs   = "X-RateLimit-Remaining-Requests"
+	HeaderRateLimitRemainingDayTok = "X-RateLimit-Remaining-Daily-Tokens"
 )
 
 // Handler implements the OpenAI and Anthropic streaming passthrough data plane.
@@ -38,6 +49,20 @@ type Handler struct {
 	MaxBodyBytes   int64
 	OnStickyDirty  func()
 	OnTriggerStart func(ctx context.Context, nodeID, recipe string) error
+	// Limiter enforces per-API-key rate_limit blocks. NewHandler sets it; a nil value
+	// is replaced with a fresh limiter on first use.
+	Limiter *RateLimiter
+
+	limiterOnce sync.Once
+}
+
+func (h *Handler) limiter() *RateLimiter {
+	h.limiterOnce.Do(func() {
+		if h.Limiter == nil {
+			h.Limiter = NewRateLimiter()
+		}
+	})
+	return h.Limiter
 }
 
 // NewHandler creates a streaming proxy handler with long-lived prefill-safe HTTP transport defaults.
@@ -62,6 +87,7 @@ func NewHandler(store *config.Store, eng *scheduler.Engine, cal *envelope.RatioC
 		Calibrator:   cal,
 		HTTPClient:   &http.Client{Transport: transport},
 		MaxBodyBytes: defaultMaxBodyBytes,
+		Limiter:      NewRateLimiter(),
 	}
 }
 
@@ -130,114 +156,266 @@ func (h *Handler) HandleLLM(proto types.ProtocolKind) http.HandlerFunc {
 		}
 
 		// Enforce API-key security caps on priority and pins.
-		req.Priority = rm.ApplyPriority(config.CapPriority(key, req.Priority))
+		keyPriority := config.CapPriority(key, req.Priority)
+		req.Priority = rm.ApplyPriority(keyPriority)
 		if (req.PinNode != "" || req.PinRecipe != "") && !config.AllowPin(key) {
 			WriteError(w, proto, http.StatusForbidden, "permission_error", "key is not permitted to pin placements", 0)
 			return
 		}
 
+		// Per-key rate limits: counted once per client request, whatever fallbacks run.
+		limitHeaders := http.Header{}
+		limited := key.RateLimit.Enabled()
+		if limited {
+			dec, err := h.limiter().Allow(key.Name, key.RateLimit, req.EstPromptTokens, time.Time{})
+			if err != nil {
+				WriteError(w, proto, http.StatusInternalServerError, "server_error", err.Error(), 0)
+				return
+			}
+			if key.RateLimit.RequestsPerMinute > 0 {
+				limitHeaders.Set(HeaderRateLimitRemainingReqs, strconv.Itoa(dec.RemainingRPM))
+			}
+			if key.RateLimit.DailyTokens > 0 {
+				limitHeaders.Set(HeaderRateLimitRemainingDayTok, strconv.Itoa(dec.RemainingDailyTokens))
+			}
+			if !dec.Allowed {
+				copyHeaderValues(w.Header(), limitHeaders)
+				WriteError(w, proto, http.StatusTooManyRequests, "rate_limit_error", dec.Reason, dec.RetryAfterS)
+				return
+			}
+		}
+
 		baseID := newRequestID()
 		reqStart := time.Now()
 
-		// Up to 2 attempts: allows transparent first-byte failover if upstream #1 fails before headers/first byte.
-		const maxAttempts = 2
-		for attempt := 0; attempt < maxAttempts; attempt++ {
-			attemptReq := *req
-			if attempt == 0 {
-				attemptReq.ID = baseID
-			} else {
-				attemptReq.ID = fmt.Sprintf("%s_r%d", baseID, attempt)
-				attemptReq.Arrival = time.Now()
+		respHeaders := limitHeaders.Clone()
+		respHeaders.Set(HeaderModel, rm.ModelID)
+		res := h.dispatch(w, r, proto, body, *req, baseID, meas, reqStart, respHeaders)
+
+		if res.fail != nil && res.fail.cascade && len(rm.Model.FallbackModels) > 0 {
+			res = h.cascadeFallbacks(w, r, proto, cfg, key, body, req, rm, keyPriority, baseID, meas, reqStart, limitHeaders, res)
+		}
+
+		if res.fail != nil {
+			copyHeaderValues(w.Header(), limitHeaders)
+			WriteError(w, proto, res.fail.status, res.fail.errType, res.fail.msg, res.fail.retryAfter)
+		}
+		if limited && res.responded {
+			total := res.usage.PromptTokens + res.usage.CompletionTokens
+			if total <= 0 && res.status < http.StatusBadRequest {
+				// A successful reply without usage (e.g. streaming without include_usage): charge the prompt estimate.
+				total = req.EstPromptTokens
 			}
+			h.limiter().RecordTokens(key.Name, total, time.Time{})
+		}
+	}
+}
 
-			plan := h.Engine.Submit(attemptReq)
-			switch plan.Action {
-			case types.ActionReject:
-				code := plan.RejectCode
-				if code == 0 {
-					code = http.StatusServiceUnavailable
-				}
-				retryAfter := 0
-				if code == http.StatusServiceUnavailable {
-					retryAfter = 5
-				}
-				WriteError(w, proto, code, "overloaded_error", plan.RejectReason, retryAfter)
-				return
+// dispatchFailure is a failure that happened before any byte reached the client.
+type dispatchFailure struct {
+	status     int
+	errType    string
+	msg        string
+	retryAfter int
+	// cascade marks failures that a fallback model may recover from.
+	cascade bool
+}
 
-			case types.ActionStartAndRoute, types.ActionQueue:
-				if plan.Action == types.ActionStartAndRoute && h.OnTriggerStart != nil {
-					go func(nodeID, recipe string) {
-						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-						defer cancel()
-						_ = h.OnTriggerStart(ctx, nodeID, recipe)
-					}(plan.TargetNodeID, plan.TargetRecipe)
-				}
-				waitCtx := r.Context()
-				var cancelWait context.CancelFunc
-				if attemptReq.MaxWait > 0 {
-					waitCtx, cancelWait = context.WithTimeout(waitCtx, attemptReq.MaxWait)
-				}
-				woken, waitErr := h.Engine.Wait(waitCtx, attemptReq.ID)
-				if cancelWait != nil {
-					cancelWait()
-				}
-				if waitErr != nil {
-					if r.Context().Err() != nil {
-						return // client disconnected
-					}
-					WriteError(w, proto, http.StatusServiceUnavailable, "overloaded_error", "timed out waiting in queue", 5)
-					return
-				}
-				if woken.Action != types.ActionRoute {
-					code := woken.RejectCode
-					if code == 0 {
-						code = http.StatusServiceUnavailable
-					}
-					WriteError(w, proto, code, "overloaded_error", woken.RejectReason, 5)
-					return
-				}
-				plan = woken
+type dispatchResult struct {
+	// fail is set when nothing was written and the client is still connected; the
+	// caller must write it (or recover by cascading to a fallback model).
+	fail *dispatchFailure
+	// responded is true once upstream response headers were sent to the client.
+	responded bool
+	status    int
+	usage     usageMetrics
+}
+
+// dispatch schedules req and forwards it upstream with one transparent first-byte
+// failover. It writes to w only once an upstream response starts; every earlier
+// failure is returned unwritten.
+func (h *Handler) dispatch(
+	w http.ResponseWriter,
+	r *http.Request,
+	proto types.ProtocolKind,
+	body []byte,
+	req types.Request,
+	baseID string,
+	meas envelope.Measurement,
+	reqStart time.Time,
+	respHeaders http.Header,
+) dispatchResult {
+	// Up to 2 attempts: allows transparent first-byte failover if upstream #1 fails before headers/first byte.
+	const maxAttempts = 2
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		attemptReq := req
+		if attempt == 0 {
+			attemptReq.ID = baseID
+		} else {
+			attemptReq.ID = fmt.Sprintf("%s_r%d", baseID, attempt)
+			attemptReq.Arrival = time.Now()
+		}
+
+		plan := h.Engine.Submit(attemptReq)
+		switch plan.Action {
+		case types.ActionReject:
+			code := plan.RejectCode
+			if code == 0 {
+				code = http.StatusServiceUnavailable
 			}
+			retryAfter := 0
+			if code == http.StatusServiceUnavailable {
+				retryAfter = 5
+			}
+			return dispatchResult{fail: &dispatchFailure{code, "overloaded_error", plan.RejectReason, retryAfter, true}}
 
-			// Fire free-capacity speculative warmup asynchronously if planned.
-			if plan.SpeculativeWarmup != nil && h.OnTriggerStart != nil {
-				wp := plan.SpeculativeWarmup
+		case types.ActionStartAndRoute, types.ActionQueue:
+			if plan.Action == types.ActionStartAndRoute && h.OnTriggerStart != nil {
 				go func(nodeID, recipe string) {
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 					defer cancel()
 					_ = h.OnTriggerStart(ctx, nodeID, recipe)
-				}(wp.NodeID, wp.Recipe)
+				}(plan.TargetNodeID, plan.TargetRecipe)
 			}
+			waitCtx := r.Context()
+			var cancelWait context.CancelFunc
+			if attemptReq.MaxWait > 0 {
+				waitCtx, cancelWait = context.WithTimeout(waitCtx, attemptReq.MaxWait)
+			}
+			woken, waitErr := h.Engine.Wait(waitCtx, attemptReq.ID)
+			if cancelWait != nil {
+				cancelWait()
+			}
+			if waitErr != nil {
+				if r.Context().Err() != nil {
+					return dispatchResult{} // client disconnected
+				}
+				return dispatchResult{fail: &dispatchFailure{http.StatusServiceUnavailable, "overloaded_error", "timed out waiting in queue", 5, true}}
+			}
+			if woken.Action != types.ActionRoute {
+				code := woken.RejectCode
+				if code == 0 {
+					code = http.StatusServiceUnavailable
+				}
+				return dispatchResult{fail: &dispatchFailure{code, "overloaded_error", woken.RejectReason, 5, true}}
+			}
+			plan = woken
+		}
 
-			upstreamBase, upstreamKeyFile, ok := h.Engine.UpstreamTarget(plan.TargetNodeID, plan.TargetRecipe)
-			if !ok {
+		// Fire free-capacity speculative warmup asynchronously if planned.
+		if plan.SpeculativeWarmup != nil && h.OnTriggerStart != nil {
+			wp := plan.SpeculativeWarmup
+			go func(nodeID, recipe string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				_ = h.OnTriggerStart(ctx, nodeID, recipe)
+			}(wp.NodeID, wp.Recipe)
+		}
+
+		upstreamBase, upstreamKeyFile, ok := h.Engine.UpstreamTarget(plan.TargetNodeID, plan.TargetRecipe)
+		if !ok {
+			h.Engine.RecordFailure(plan.TargetNodeID, plan.TargetInstanceID, defaultQuarantineTime, true)
+			h.Engine.Complete(attemptReq.ID, scheduler.CompletionObs{Failed: true})
+			if attempt+1 < maxAttempts {
+				continue
+			}
+			return dispatchResult{fail: &dispatchFailure{http.StatusBadGateway, "api_error", "no upstream URL configured for selected recipe", 2, true}}
+		}
+
+		out, retryable, err := h.forwardRequest(w, r, proto, upstreamBase, upstreamKeyFile, body, attemptReq, meas, plan, reqStart, respHeaders)
+		if err != nil {
+			// Never blame or quarantine a healthy upstream when the client cancelled the request.
+			if r.Context().Err() == nil {
 				h.Engine.RecordFailure(plan.TargetNodeID, plan.TargetInstanceID, defaultQuarantineTime, true)
-				h.Engine.Complete(attemptReq.ID, scheduler.CompletionObs{Failed: true})
-				if attempt+1 < maxAttempts {
-					continue
-				}
-				WriteError(w, proto, http.StatusBadGateway, "api_error", "no upstream URL configured for selected recipe", 2)
-				return
 			}
+			h.Engine.Complete(attemptReq.ID, scheduler.CompletionObs{Failed: true})
+			if r.Context().Err() != nil {
+				return dispatchResult{}
+			}
+			if retryable && attempt+1 < maxAttempts {
+				continue
+			}
+			if retryable {
+				return dispatchResult{fail: &dispatchFailure{http.StatusBadGateway, "api_error", err.Error(), 2, true}}
+			}
+			return dispatchResult{responded: out.responded, status: out.status, usage: out.usage}
+		}
+		return dispatchResult{responded: out.responded, status: out.status, usage: out.usage}
+	}
+	return dispatchResult{fail: &dispatchFailure{http.StatusBadGateway, "api_error", "no upstream attempt succeeded", 2, true}}
+}
 
-			retryable, err := h.forwardRequest(w, r, proto, upstreamBase, upstreamKeyFile, body, attemptReq, meas, plan, reqStart)
-			if err != nil {
-				// Never blame or quarantine a healthy upstream when the client cancelled the request.
-				if r.Context().Err() == nil {
-					h.Engine.RecordFailure(plan.TargetNodeID, plan.TargetInstanceID, defaultQuarantineTime, true)
-				}
-				h.Engine.Complete(attemptReq.ID, scheduler.CompletionObs{Failed: true})
-				if retryable && attempt+1 < maxAttempts && r.Context().Err() == nil {
-					continue
-				}
-				if retryable && r.Context().Err() == nil {
-					WriteError(w, proto, http.StatusBadGateway, "api_error", err.Error(), 2)
-				}
-				return
-			}
-			return
+// cascadeFallbacks walks the primary model's fallback_models (breadth first, then
+// each fallback's own fallbacks) after the primary failed before its first byte.
+// Models the key may not use are skipped; visited guards against loops even if a
+// hot-reloaded config were to contain one. Returns the first non-cascadable result,
+// or the primary failure annotated with the models tried.
+func (h *Handler) cascadeFallbacks(
+	w http.ResponseWriter,
+	r *http.Request,
+	proto types.ProtocolKind,
+	cfg *config.CoordinatorConfig,
+	key *config.APIKeySpec,
+	body []byte,
+	req *types.Request,
+	rm config.ResolvedModel,
+	keyPriority types.Priority,
+	baseID string,
+	meas envelope.Measurement,
+	reqStart time.Time,
+	limitHeaders http.Header,
+	primary dispatchResult,
+) dispatchResult {
+	visited := map[string]bool{rm.ModelID: true}
+	queue := append([]string(nil), rm.Model.FallbackModels...)
+	var tried []string
+	for len(queue) > 0 && len(tried) < maxFallbackModels {
+		name := queue[0]
+		queue = queue[1:]
+		fbRM, ok := config.ResolveModel(cfg, name)
+		if !ok || visited[fbRM.ModelID] {
+			continue
+		}
+		visited[fbRM.ModelID] = true
+		queue = append(queue, fbRM.Model.FallbackModels...)
+		if !config.AllowResolved(key, fbRM) {
+			continue
+		}
+
+		fbReq := *req
+		fbReq.RequestedModel = name
+		fbReq.Arrival = time.Now()
+		// A pin targets the primary model's placements; let the fallback schedule freely.
+		fbReq.PinNode = ""
+		fbReq.PinRecipe = ""
+		fbReq.Priority = fbRM.ApplyPriority(keyPriority)
+		if req.MaxWait > 0 {
+			// max_wait bounds the whole request, not each model tried.
+			fbReq.MaxWait = max(req.MaxWait-time.Since(reqStart), time.Millisecond)
+		}
+
+		hdr := limitHeaders.Clone()
+		hdr.Set(HeaderModel, fbRM.ModelID)
+		hdr.Set(HeaderFallbackFrom, req.RequestedModel)
+		tried = append(tried, name)
+		res := h.dispatch(w, r, proto, body, fbReq, fmt.Sprintf("%s_fb%d", baseID, len(tried)), meas, reqStart, hdr)
+		if res.fail == nil || !res.fail.cascade {
+			return res
 		}
 	}
+	if len(tried) > 0 {
+		f := *primary.fail
+		f.msg = fmt.Sprintf("%s (fallback models also unavailable: %s)", f.msg, strings.Join(tried, ", "))
+		primary.fail = &f
+	}
+	return primary
+}
+
+// forwardOutcome reports what forwardRequest delivered to the client.
+type forwardOutcome struct {
+	responded bool
+	status    int
+	usage     usageMetrics
 }
 
 func (h *Handler) forwardRequest(
@@ -251,15 +429,16 @@ func (h *Handler) forwardRequest(
 	meas envelope.Measurement,
 	plan types.Plan,
 	reqStart time.Time,
-) (retryableBeforeFirstByte bool, err error) {
+	respHeaders http.Header,
+) (out forwardOutcome, retryableBeforeFirstByte bool, err error) {
 	targetURL, err := joinUpstreamURL(upstreamBase, r.URL.Path, r.URL.RawQuery)
 	if err != nil {
-		return true, fmt.Errorf("invalid upstream URL: %w", err)
+		return out, true, fmt.Errorf("invalid upstream URL: %w", err)
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
 	if err != nil {
-		return true, err
+		return out, true, err
 	}
 	copyRequestHeaders(upReq.Header, r.Header)
 	if upstreamKeyFile != "" {
@@ -278,13 +457,13 @@ func (h *Handler) forwardRequest(
 	dispatchStart := time.Now()
 	resp, err := h.HTTPClient.Do(upReq)
 	if err != nil {
-		return true, fmt.Errorf("upstream dial/request failed: %w", err)
+		return out, true, fmt.Errorf("upstream dial/request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	// Before any byte is sent to the client, treat 502/503/504 as failover-eligible.
 	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
-		return true, fmt.Errorf("upstream returned %d", resp.StatusCode)
+		return out, true, fmt.Errorf("upstream returned %d", resp.StatusCode)
 	}
 
 	// Copy response headers & attach Tarmac observability headers.
@@ -301,7 +480,10 @@ func (h *Handler) forwardRequest(
 		}
 	}
 	w.Header().Set("X-Tarmac-Cache-Hit", strconv.FormatBool(cacheHit))
+	copyHeaderValues(w.Header(), respHeaders)
 	w.WriteHeader(resp.StatusCode)
+	out.responded = true
+	out.status = resp.StatusCode
 
 	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	flusher, canFlush := w.(http.Flusher)
@@ -322,7 +504,8 @@ func (h *Handler) forwardRequest(
 				sniffer.Feed(chunk)
 				if _, writeErr := w.Write(chunk); writeErr != nil {
 					h.Engine.Complete(req.ID, scheduler.CompletionObs{Failed: true})
-					return false, nil
+					out.usage = sniffer.metrics
+					return out, false, nil
 				}
 				if canFlush {
 					flusher.Flush()
@@ -331,7 +514,8 @@ func (h *Handler) forwardRequest(
 			if readErr != nil {
 				if !errors.Is(readErr, io.EOF) {
 					h.Engine.Complete(req.ID, scheduler.CompletionObs{Failed: true})
-					return false, nil
+					out.usage = sniffer.metrics
+					return out, false, nil
 				}
 				break
 			}
@@ -341,7 +525,7 @@ func (h *Handler) forwardRequest(
 		respBody, readErr := io.ReadAll(resp.Body)
 		if readErr != nil {
 			h.Engine.Complete(req.ID, scheduler.CompletionObs{Failed: true})
-			return false, nil
+			return out, false, nil
 		}
 		firstByteAt = time.Now()
 		_, _ = w.Write(respBody)
@@ -384,7 +568,8 @@ func (h *Handler) forwardRequest(
 	if h.OnStickyDirty != nil {
 		h.OnStickyDirty()
 	}
-	return false, nil
+	out.usage = usage
+	return out, false, nil
 }
 
 // HandleModels serves GET /v1/models advertising logical models with their guaranteed envelopes.
@@ -470,6 +655,13 @@ func copyRequestHeaders(dst, src http.Header) {
 		for _, v := range vals {
 			dst.Add(ck, v)
 		}
+	}
+}
+
+// copyHeaderValues sets every header in src on dst, replacing existing values.
+func copyHeaderValues(dst, src http.Header) {
+	for k, vals := range src {
+		dst[http.CanonicalHeaderKey(k)] = append([]string(nil), vals...)
 	}
 }
 

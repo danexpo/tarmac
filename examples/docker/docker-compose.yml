@@ -1,0 +1,144 @@
+# Tarmac coordinator in Docker, with optional Prometheus + Grafana.
+#
+#   docker compose up -d                          # coordinator only
+#   docker compose --profile monitoring up -d     # + Prometheus (:9090) + Grafana (:3000)
+#
+# Layout (relative to this file; see README.md for the `tarmac init` steps):
+#   ./config/coordinator.yaml   read-only, hot-reload with: docker compose kill -s HUP tarmac-coordinator
+#   ./secrets/*.key             read-only, 0600, owned by TARMAC_UID
+#   ./state/                    sticky sessions + EWMAs (writable)
+#
+# GPU agents run natively on each GPU host and dial http://<docker-host>:8092.
+# Requires Docker Compose v2.23+ (inline `configs.content`).
+
+name: tarmac
+
+services:
+  tarmac-coordinator:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${TARMAC_VERSION:-dev}
+    image: tarmac:${TARMAC_VERSION:-dev}
+    container_name: tarmac-coordinator
+    command: ["coordinator", "--config", "/etc/tarmac/coordinator.yaml"]
+    # Match the host owner of ./secrets and ./state (set in .env, see README).
+    user: "${TARMAC_UID:-10001}:${TARMAC_GID:-10001}"
+    restart: unless-stopped
+    ports:
+      - "${TARMAC_LISTEN_ADDR:-0.0.0.0}:8092:8092" # OpenAI/Anthropic API + control plane (agents dial this)
+      - "${TARMAC_STATS_ADDR:-0.0.0.0}:8099:8099" # dashboard + /metrics; set TARMAC_STATS_ADDR=127.0.0.1 to keep it local
+    volumes:
+      # Nested binds: config/secrets and config/state must exist as (empty) mount points.
+      - ./config:/etc/tarmac:ro
+      - ./secrets:/etc/tarmac/secrets:ro
+      - ./state:/etc/tarmac/state
+    environment:
+      TZ: ${TZ:-UTC}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s # let in-flight streams finish
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus:v3.5.0
+    container_name: tarmac-prometheus
+    restart: unless-stopped
+    depends_on: [tarmac-coordinator]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-30d}
+    configs:
+      - source: prometheus_config
+        target: /etc/prometheus/prometheus.yml
+    volumes:
+      - prometheus-data:/prometheus
+    ports:
+      - "${PROMETHEUS_ADDR:-127.0.0.1}:9090:9090"
+    security_opt:
+      - no-new-privileges:true
+
+  grafana:
+    profiles: [monitoring]
+    image: grafana/grafana:12.1.0
+    container_name: tarmac-grafana
+    restart: unless-stopped
+    depends_on: [prometheus]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_USERS_DEFAULT_THEME: dark
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/tarmac/tarmac-fleet-dashboard.json
+    configs:
+      - source: grafana_datasource
+        target: /etc/grafana/provisioning/datasources/tarmac.yml
+      - source: grafana_dashboards
+        target: /etc/grafana/provisioning/dashboards/tarmac.yml
+      - source: tarmac_dashboard
+        target: /etc/grafana/dashboards/tarmac/tarmac-fleet-dashboard.json
+    volumes:
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${GRAFANA_ADDR:-0.0.0.0}:3000:3000"
+    security_opt:
+      - no-new-privileges:true
+
+configs:
+  prometheus_config:
+    content: |
+      global:
+        scrape_interval: 15s
+        evaluation_interval: 15s
+      scrape_configs:
+        - job_name: tarmac
+          metrics_path: /metrics
+          static_configs:
+            - targets: ["tarmac-coordinator:8099"]
+              labels:
+                fleet: tarmac
+
+  grafana_datasource:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          uid: tarmac-prometheus
+          type: prometheus
+          access: proxy
+          url: http://prometheus:9090
+          isDefault: true
+          editable: false
+          jsonData:
+            timeInterval: 15s
+
+  grafana_dashboards:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: tarmac
+          folder: Tarmac
+          type: file
+          disableDeletion: false
+          allowUiUpdates: true
+          updateIntervalSeconds: 60
+          options:
+            path: /etc/grafana/dashboards/tarmac
+
+  tarmac_dashboard:
+    file: ../grafana/tarmac-fleet-dashboard.json
+
+volumes:
+  prometheus-data:
+  grafana-data:

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/danexpo/tarmac/internal/config"
+	"github.com/danexpo/tarmac/internal/discovery"
 	"github.com/danexpo/tarmac/internal/proxy"
 	"github.com/danexpo/tarmac/internal/scheduler"
 	"github.com/danexpo/tarmac/internal/types"
@@ -19,16 +20,35 @@ type Server struct {
 	Engine   *scheduler.Engine
 	Proxy    *proxy.Handler
 	OnReload func() error
+	JoinAPI  *discovery.JoinAPI
 }
 
 // New creates a coordinator HTTP Server.
 func New(store *config.Store, eng *scheduler.Engine, prx *proxy.Handler, onReload func() error) *Server {
-	return &Server{
+	s := &Server{
 		Store:    store,
 		Engine:   eng,
 		Proxy:    prx,
 		OnReload: onReload,
 	}
+	s.JoinAPI = &discovery.JoinAPI{
+		Store: discovery.NewJoinStore(),
+		ClusterSecret: func() string {
+			if store == nil {
+				return ""
+			}
+			cfg := store.Get()
+			if cfg == nil {
+				return ""
+			}
+			return string(cfg.ClusterSecret)
+		},
+		Authorize: func(w http.ResponseWriter, r *http.Request) bool {
+			_, ok := s.requireAuth(w, r, true)
+			return ok
+		},
+	}
+	return s
 }
 
 // Handler returns the main coordinator HTTP mux (data plane + compat shim + control plane).
@@ -69,6 +89,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/tarmac/leases", s.handleLeases)
 	mux.HandleFunc("/v1/tarmac/leases/", s.handleLeaseByID)
 	mux.HandleFunc("/v1/tarmac/reload", s.handleReload)
+	if s.JoinAPI != nil {
+		mux.HandleFunc("/v1/tarmac/join-token", s.JoinAPI.HandleToken)
+		mux.HandleFunc("/v1/tarmac/join-token/", s.JoinAPI.HandleToken)
+		mux.HandleFunc("/v1/tarmac/join", s.JoinAPI.HandleJoin)
+	}
 
 	// Coordinator <-> Node Agent Desired-State Protocol (authenticated by cluster secret)
 	mux.HandleFunc("/v1/tarmac/agent/heartbeat", s.handleAgentHeartbeat)
@@ -95,6 +120,8 @@ func (s *Server) StatsHandler() http.Handler {
 	})
 	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/dashboard", s.handleDashboardAPI)
+	mux.HandleFunc("/api/events", s.handleDashboardEvents)
+	mux.HandleFunc("/api/explain/", s.handleDashboardExplain)
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/ui", s.handleDashboardUI)
 	mux.HandleFunc("/ui/", s.handleDashboardUI)

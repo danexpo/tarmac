@@ -53,9 +53,42 @@ type APIKeySpec struct {
 	AllowPin        bool           `yaml:"allow_pin,omitempty"`
 	AllowedModels   []string       `yaml:"allowed_models,omitempty"`
 	AllowedServices []string       `yaml:"allowed_services,omitempty"`
+	// RateLimit optionally caps this key's request rate and token usage (nil = unlimited).
+	RateLimit *RateLimitSpec `yaml:"rate_limit,omitempty" json:"rate_limit,omitempty"`
 
 	// Key is the resolved secret value (never serialized).
 	Key string `yaml:"-"`
+}
+
+// RateLimitSpec is a per-key rate_limit block. Zero (or omitted) means unlimited.
+type RateLimitSpec struct {
+	// RequestsPerMinute caps admitted requests over a sliding 60-second window.
+	RequestsPerMinute int `yaml:"requests_per_minute,omitempty" json:"requests_per_minute,omitempty"`
+	// TokensPerMinute caps measured prompt+completion tokens over a sliding 60-second window.
+	TokensPerMinute int `yaml:"tokens_per_minute,omitempty" json:"tokens_per_minute,omitempty"`
+	// DailyTokens caps measured prompt+completion tokens per UTC calendar day.
+	DailyTokens int `yaml:"daily_tokens,omitempty" json:"daily_tokens,omitempty"`
+}
+
+// Enabled reports whether any limit is set.
+func (r *RateLimitSpec) Enabled() bool {
+	return r != nil && (r.RequestsPerMinute > 0 || r.TokensPerMinute > 0 || r.DailyTokens > 0)
+}
+
+// Validate rejects negative limits.
+func (r *RateLimitSpec) Validate() error {
+	if r == nil {
+		return nil
+	}
+	switch {
+	case r.RequestsPerMinute < 0:
+		return errors.New("rate_limit.requests_per_minute must be >= 0")
+	case r.TokensPerMinute < 0:
+		return errors.New("rate_limit.tokens_per_minute must be >= 0")
+	case r.DailyTokens < 0:
+		return errors.New("rate_limit.daily_tokens must be >= 0")
+	}
+	return nil
 }
 
 // SchedulerConfig mirrors the scheduler: block. Unset fields keep DefaultSchedulerConfig values.
@@ -229,6 +262,9 @@ func (cfg *CoordinatorConfig) resolveAndValidateKeys(baseDir string) error {
 				return fmt.Errorf("api_keys[%s]: allowed_services contains an empty entry", k.Name)
 			}
 		}
+		if err := k.RateLimit.Validate(); err != nil {
+			return fmt.Errorf("api_keys[%s]: %w", k.Name, err)
+		}
 	}
 	return nil
 }
@@ -315,6 +351,75 @@ func (cfg *CoordinatorConfig) validateModels() error {
 			}
 		}
 		cfg.Models[id] = m
+	}
+	return cfg.validateFallbacks(ids, owner)
+}
+
+// validateFallbacks checks fallback_models once every model ID and alias is known:
+// each entry must name another model (ID or alias), appear once, and the
+// fallback graph over primary model IDs must be acyclic.
+func (cfg *CoordinatorConfig) validateFallbacks(ids []string, owner map[string]string) error {
+	edges := make(map[string][]string, len(ids))
+	for _, id := range ids {
+		seen := make(map[string]bool)
+		for _, fb := range cfg.Models[id].FallbackModels {
+			if strings.TrimSpace(fb) == "" || fb != strings.TrimSpace(fb) {
+				return fmt.Errorf("models[%s]: fallback_models contains an invalid entry %q", id, fb)
+			}
+			target, ok := owner[fb]
+			if !ok {
+				return fmt.Errorf("models[%s]: fallback_models entry %q is not a defined model or alias", id, fb)
+			}
+			if target == id {
+				return fmt.Errorf("models[%s]: fallback_models entry %q refers to the model itself", id, fb)
+			}
+			if seen[fb] {
+				return fmt.Errorf("models[%s]: fallback_models lists %q twice", id, fb)
+			}
+			seen[fb] = true
+			edges[id] = append(edges[id], target)
+		}
+	}
+
+	const (
+		unvisited = iota
+		visiting
+		done
+	)
+	state := make(map[string]int, len(ids))
+	var stack []string
+	var visit func(id string) error
+	visit = func(id string) error {
+		state[id] = visiting
+		stack = append(stack, id)
+		for _, next := range edges[id] {
+			switch state[next] {
+			case visiting:
+				start := 0
+				for i, s := range stack {
+					if s == next {
+						start = i
+						break
+					}
+				}
+				cycle := append(append([]string{}, stack[start:]...), next)
+				return fmt.Errorf("models: fallback_models cycle detected: %s", strings.Join(cycle, " -> "))
+			case unvisited:
+				if err := visit(next); err != nil {
+					return err
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[id] = done
+		return nil
+	}
+	for _, id := range ids {
+		if state[id] == unvisited {
+			if err := visit(id); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

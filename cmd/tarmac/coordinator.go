@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/danexpo/tarmac/internal/config"
+	"github.com/danexpo/tarmac/internal/discovery"
 	"github.com/danexpo/tarmac/internal/envelope"
 	"github.com/danexpo/tarmac/internal/persist"
 	"github.com/danexpo/tarmac/internal/proxy"
@@ -388,6 +390,10 @@ func runCoordinator(args []string) error {
 	}()
 
 	cfg := app.store.Get()
+	if adv := startDiscoveryAdvertiser(ctx, app, logger); adv != nil {
+		defer adv.Close()
+	}
+
 	mainSrv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           app.server.Handler(),
@@ -396,11 +402,14 @@ func runCoordinator(args []string) error {
 
 	var statsSrv *http.Server
 	if cfg.StatsListen != "" && cfg.StatsListen != cfg.Listen {
+		sseCtx, sseCancel := context.WithCancel(context.Background())
 		statsSrv = &http.Server{
 			Addr:              cfg.StatsListen,
 			Handler:           app.server.StatsHandler(),
 			ReadHeaderTimeout: 10 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return sseCtx },
 		}
+		statsSrv.RegisterOnShutdown(sseCancel)
 		go func() {
 			logger.Printf("stats listening on %s", statsSrv.Addr)
 			if err := statsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -431,4 +440,41 @@ func runCoordinator(args []string) error {
 		}
 		return nil
 	}
+}
+
+func startDiscoveryAdvertiser(ctx context.Context, app *coordinatorApp, logger *log.Logger) *discovery.Advertiser {
+	cfg := app.store.Get()
+	if cfg == nil {
+		return nil
+	}
+	adv, err := discovery.NewAdvertiser(discovery.AdvertiserConfig{
+		Secret: string(cfg.ClusterSecret),
+		Logger: logger,
+		Info: func() discovery.Announcement {
+			cur := app.store.Get()
+			if cur == nil {
+				cur = cfg
+			}
+			statsURL := ""
+			if cur.StatsListen != "" {
+				statsURL = discovery.URLFromListen(cur.StatsListen) + "/"
+			}
+			snap := app.engine.DashboardSnapshot()
+			return discovery.Announcement{
+				Version:   version,
+				URL:       discovery.URLFromListen(cur.Listen),
+				StatsURL:  statsURL,
+				NodeCount: snap.Summary.NodesTotal,
+			}
+		},
+	})
+	if err != nil {
+		logger.Printf("discovery advertiser disabled: %v", err)
+		return nil
+	}
+	if err := adv.Start(ctx); err != nil {
+		logger.Printf("discovery advertiser disabled: %v", err)
+		return nil
+	}
+	return adv
 }

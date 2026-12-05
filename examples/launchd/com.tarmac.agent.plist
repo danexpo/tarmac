@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Tarmac node agent for macOS on Apple Silicon (Mac Studio, Mac mini, MacBook Pro).
+
+  Runs as a per-user LaunchAgent so Metal engines (llama-server, MLX, etc.) get
+  the GPU and the user's Homebrew tools. Starts at login and restarts on exit.
+
+  1. Install the binary:
+       curl -fsSL https://github.com/danexpo/tarmac/releases/latest/download/tarmac-darwin-arm64 \
+         -o /opt/homebrew/bin/tarmac && chmod +x /opt/homebrew/bin/tarmac
+       xattr -d com.apple.quarantine /opt/homebrew/bin/tarmac 2>/dev/null || true
+  2. Scaffold the node config in ~/tarmac-config with `tarmac init` in agent mode
+     (flags: mode agent, dir ~/tarmac-config, node mac-studio, coordinator-url
+     http://10.0.0.1:8092; XML comments cannot hold the double-dash flag syntax,
+     so the exact command is in examples/docker/README.md). Then copy the
+     coordinator's secrets/cluster.key over ~/tarmac-config/secrets/cluster.key
+     and set the real engine and model paths in the recipe.
+  3. Edit this file: replace /Users/YOUR_USER, the node ID, coordinator URL and
+     data address. This replaces the home directory placeholder in one step:
+       sed -i '' "s#/Users/YOUR_USER#$HOME#g" com.tarmac.agent.plist
+  4. Install and start:
+       mkdir -p ~/Library/LaunchAgents ~/Library/Logs
+       cp com.tarmac.agent.plist ~/Library/LaunchAgents/
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tarmac.agent.plist
+     (older macOS: launchctl load -w ~/Library/LaunchAgents/com.tarmac.agent.plist)
+
+  Status:    launchctl print gui/$(id -u)/com.tarmac.agent
+  Restart:   launchctl kickstart -k gui/$(id -u)/com.tarmac.agent
+  Stop:      launchctl bootout gui/$(id -u)/com.tarmac.agent
+             (older macOS: launchctl unload -w ~/Library/LaunchAgents/com.tarmac.agent.plist)
+  Logs:      tail -f ~/Library/Logs/tarmac-agent.log
+
+  The first start may trigger a macOS "accept incoming network connections"
+  prompt for port 8190: allow it, or the coordinator cannot reach this node.
+  To keep the agent running with the lid closed or nobody logged in, enable
+  automatic login and disable sleep (System Settings > Energy).
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.tarmac.agent</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/tarmac</string>
+		<string>agent</string>
+		<string>--node</string>
+		<string>mac-studio</string>
+		<string>--coordinator</string>
+		<string>http://10.0.0.1:8092</string>
+		<string>--cluster-key</string>
+		<string>/Users/YOUR_USER/tarmac-config/secrets/cluster.key</string>
+		<string>--recipes</string>
+		<string>/Users/YOUR_USER/tarmac-config/recipes</string>
+		<string>--listen</string>
+		<string>0.0.0.0:8190</string>
+		<string>--data-addr</string>
+		<string>http://mac-studio.local:8190</string>
+		<string>--state</string>
+		<string>/Users/YOUR_USER/tarmac-config/state/agent-mac-studio.json</string>
+	</array>
+
+	<key>WorkingDirectory</key>
+	<string>/Users/YOUR_USER/tarmac-config</string>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>HOME</key>
+		<string>/Users/YOUR_USER</string>
+	</dict>
+
+	<key>RunAtLoad</key>
+	<true/>
+
+	<key>KeepAlive</key>
+	<true/>
+
+	<!-- Wait 10 s between restarts so a bad config does not spin. -->
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+
+	<!-- Give in-flight requests time to finish on stop (SIGTERM, then SIGKILL). -->
+	<key>ExitTimeOut</key>
+	<integer>30</integer>
+
+	<!-- Not throttled like a Background job; engines keep full CPU/GPU priority. -->
+	<key>ProcessType</key>
+	<string>Standard</string>
+
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>65536</integer>
+	</dict>
+
+	<key>StandardOutPath</key>
+	<string>/Users/YOUR_USER/Library/Logs/tarmac-agent.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/YOUR_USER/Library/Logs/tarmac-agent.log</string>
+</dict>
+</plist>

@@ -115,6 +115,10 @@ type ModelSpec struct {
 	Guaranteed   Envelope             `yaml:"guaranteed" json:"guaranteed"`
 	QualityOrder []string             `yaml:"quality_order" json:"quality_order"`
 	Aliases      map[string]AliasSpec `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	// FallbackModels lists other models (primary IDs or aliases), in order, that the
+	// proxy may cascade to when this model cannot be scheduled or fails before the
+	// first byte reaches the client.
+	FallbackModels []string `yaml:"fallback_models,omitempty" json:"fallback_models,omitempty"`
 }
 
 // RecipeCapabilities describes what one concrete placement recipe can serve.

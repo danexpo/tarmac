@@ -43,7 +43,7 @@ Tarmac replaces that glue with a single lightweight Go binary:
 
 ## Live Dashboard
 
-Tarmac includes a built-in, zero-dependency web dashboard on `http://<coordinator>:8099/` so you can watch your fleet in real time: active chat & coding sessions (`Generating` vs `Tooling` between turns), live GPU VRAM, temperatures, power draw, utilization animations, GPU leases, and recent turn speeds.
+Tarmac includes a built-in, zero-dependency web dashboard on `http://<coordinator>:8099/` streamed in real time over **Server-Sent Events (`/api/events`)** with automatic polling fallback. Watch active chat & coding sessions (`Generating` vs `Tooling`), per-node rolling throughput/utilization/VRAM **sparklines**, live GPU temperatures & power draw, and **click any turn** to open a slide-over routing trace showing every candidate's ETA breakdown.
 
 The dashboard is **read-only by default** for safe LAN viewing. Click **Admin** in the top bar and enter an admin-scope API key (kept in `sessionStorage` for the current tab only) to unlock one-click **Drain / Undrain**, **Lease / Release GPUs**, **Unload Instance**, and **Reload Config** controls. *(Put a TLS reverse proxy in front of `:8099` if you unlock admin controls over an untrusted network.)*
 
@@ -57,7 +57,7 @@ The dashboard is **read-only by default** for safe LAN viewing. Click **Admin** 
 
 - **ETA & KV-cache-aware scheduling:** Ranks warm and cold placements across nodes by predicted completion time using concurrency-bucketed EWMA prefill/decode telemetry, pooled KV-cache headroom, sticky cumulative prefix-hash affinity (HMAC-SHA256), and cache-value eviction decay.
 - **Guaranteed capability envelopes:** Enforces required context window, vision, and tool-calling constraints per logical model and alias so oversized or multimodal turns never hit an under-provisioned backend.
-- **Priority QoS & aging queue:** `interactive`, `agent`, and `batch` priority classes with interactive slot reservation, global aging queue, and first-byte failover with automatic unhealthy-instance quarantine.
+- **Priority QoS, fallback cascading & rate limits:** `interactive`, `agent`, and `batch` priority classes with interactive slot reservation, global aging queue, first-byte failover, `fallback_models` cascading (with cycle validation & `X-Tarmac-Fallback-From`), and per-API-key RPM/TPM rate limits + UTC daily token budgets.
 - **Cross-platform 4-vendor node agents:**
   - **NVIDIA (CUDA):** `nvidia-smi` on Linux & Windows (with `/proc/driver/nvidia` fallback on Linux) and `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
   - **AMD (ROCm HIP):** DRM sysfs + KFD topology PCI-to-ROCm index mapping (`ROCR_VISIBLE_DEVICES`, never polluting `CUDA_VISIBLE_DEVICES`).
@@ -66,7 +66,8 @@ The dashboard is **read-only by default** for safe LAN viewing. Click **Admin** 
   - Manages backend lifecycles via `systemd-scope` (Linux cgroups + `MemoryMax`/`MemorySwapMax`), **`process`** (zero-systemd direct process-group runner for containers, macOS, Windows, and minimal Linux with PID start-time validation and graceful `stop_timeout_s` teardown), `systemd-unit`, or `external` attach, plus `foreign_busy` protection for unmanaged GPU workloads.
 - **Whole-card GPU/RAM leases:** Reserve one GPU, all GPUs, or a specific PCI device on any node — Tarmac drains/unloads conflicting models and blocks new routes until the command exits or the lease is released/expires.
 - **Protocol & service support:** OpenAI Chat Completions, Completions, Embeddings, stateless OpenAI Responses, Anthropic Messages + `count_tokens`, HTTP+WebSocket service passthrough (`/upstream/<service>/*` for ComfyUI, etc.), and `llama-swap`-compatible status/pause endpoints.
-- **Engine agnostic + Prometheus `/metrics`:** Recipes can launch `llama-server`, [Chinook](https://github.com/danexpo/chinook), `vLLM`, `SGLang`, `Ollama`, or any OpenAI-compatible HTTP backend (`/slots` automatically backs off cleanly on 404/405/501), and the coordinator exports native Prometheus gauges on `/metrics` and `/v1/tarmac/metrics`.
+- **Zero-config LAN onboarding & fleet calibration:** `tarmac init` scaffolds keys & starter recipes, `tarmac discover` / `tarmac join` pairs new GPU nodes over the LAN with single-use join tokens, and `tarmac bench --write-priors` measures real prefill/decode speeds across every node and updates recipe priors in place while preserving YAML comments.
+- **Engine agnostic + Prometheus & Grafana:** Recipes can launch `llama-server`, [Chinook](https://github.com/danexpo/chinook), `vLLM`, `SGLang`, `Ollama`, or any OpenAI-compatible HTTP backend (`/slots` automatically backs off cleanly on 404/405/501), and the coordinator exports native Prometheus gauges on `/metrics` with a ready-to-import 23-panel [Grafana dashboard](examples/grafana/tarmac-fleet-dashboard.json).
 - **Single static binary:** `CGO_ENABLED=0` Go binary with one external dependency (`gopkg.in/yaml.v3`) and zero-downtime `tarmac reload` / `SIGHUP` config hot-reload.
 
 ---
@@ -100,7 +101,7 @@ TARMAC_REAL_HOST=1 go test -race -count=1 ./...
 
 ## Quick Start
 
-Sample configurations, multi-vendor recipes (`CUDA`, `ROCm`, `Arc Vulkan`, `Apple Metal`, `vLLM`, `Ollama`, `ComfyUI`), and systemd units live in [`examples/`](examples/).
+Sample configurations, multi-vendor recipes (`CUDA`, `ROCm`, `Arc Vulkan`, `Apple Metal`, `vLLM`, `Ollama`, `ComfyUI`), [`examples/docker/`](examples/docker/) (Compose + Prometheus + Grafana), [`examples/systemd/`](examples/systemd/), [`examples/launchd/`](examples/launchd/) (macOS), and [`examples/windows/`](examples/windows/) live in [`examples/`](examples/).
 
 ### 1. Single-node (`tarmac init` + `tarmac up`)
 
@@ -120,20 +121,17 @@ Open the live dashboard at `http://localhost:8099/` and point OpenAI / Anthropic
    ```bash
    tarmac coordinator --config /etc/tarmac/coordinator.yaml
    ```
-2. Start a node agent on each GPU host (sharing `cluster.key`, restricting `:8190` in your firewall to the coordinator IP):
+2. Add any GPU host on your LAN in two commands with a one-time join token (auto-discovers the coordinator on UDP `8093`, verifies its fingerprint, installs `0600` `cluster.key`, and scaffolds a GPU-matched recipe):
    ```bash
-   tarmac agent \
-     --node node-cuda \
-     --coordinator http://10.0.0.1:8092 \
-     --cluster-key /etc/tarmac/secrets/cluster.key \
-     --recipes /etc/tarmac/recipes \
-     --listen 0.0.0.0:8190 \
-     --data-addr http://10.0.0.10:8190 \
-     --state /var/lib/tarmac/agent.json
-   ```
-3. Point OpenAI / Anthropic clients at `http://10.0.0.1:8092/v1` and open the live dashboard at `http://10.0.0.1:8099/`.
+   # On the coordinator (or admin laptop):
+   tarmac join --mint
 
-See [`examples/systemd/`](examples/systemd/) for ready-to-adapt systemd units.
+   # On the new Linux / macOS / Windows GPU host (paste the printed command):
+   tarmac join --token tmj_... --dir ./tarmac-agent
+   ```
+3. Or start `tarmac agent` manually (`--node`, `--coordinator`, `--cluster-key`, `--recipes`, `--listen 0.0.0.0:8190`, `--data-addr`). Point OpenAI / Anthropic clients at `http://10.0.0.1:8092/v1` and open the live dashboard at `http://10.0.0.1:8099/`.
+
+See [`examples/systemd/`](examples/systemd/), [`examples/launchd/`](examples/launchd/), [`examples/windows/`](examples/windows/), and [`examples/docker/`](examples/docker/) for service & container setups.
 
 ---
 
@@ -166,6 +164,11 @@ Set `TARMAC_URL` and `TARMAC_KEY_FILE` (or pass `--url` and `--key-file`):
 ```bash
 tarmac init [--dir <path>] [--mode single|coordinator|agent] [--node <id>] [--force]
                                                    # Auto-detect GPUs, generate 0600 keys & starter config
+tarmac discover [--timeout 3s] [--json]            # Discover Tarmac coordinators on the LAN
+tarmac join --mint [--ttl 10m]                     # Mint a one-time join token on the coordinator
+tarmac join --token <tok> [--coordinator URL]      # Pair a new GPU host automatically
+tarmac bench --model <id> [--concurrency N] [--write-priors <dir>] [--json]
+                                                   # Benchmark nodes & calibrate recipe priors in place
 tarmac status [--json]                             # Fleet nodes, GPUs, instances, speeds, leases
 tarmac budget --model <id> [--priority agent|batch|interactive]
                                                    # Live concurrency & recommended_subagents
@@ -189,8 +192,8 @@ tarmac version                                     # Print build info
 
 - **Data plane (`:8092`):** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/responses` (stateless), `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
 - **Services (`:8092`):** `/upstream/<service>/*` (HTTP + WebSocket passthrough with on-demand startup)
-- **Control plane (`:8092`, admin key):** `/v1/tarmac/status`, `/v1/tarmac/dashboard`, `/v1/tarmac/metrics`, `/v1/tarmac/budget`, `/v1/tarmac/explain/<req-id>`, `/v1/tarmac/pins`, `/v1/tarmac/nodes/<id>/drain`, `/v1/tarmac/leases`, `/v1/tarmac/reload`
-- **Observability & dashboard (`:8099`):** `/` (`/ui`) embedded dashboard, `/api/dashboard`, `/api/stats`, `/metrics` (Prometheus), `/health`, plus admin-authenticated `/api/admin/{auth,nodes/*,leases,unload,reload}`
+- **Control plane (`:8092`, admin key):** `/v1/tarmac/status`, `/v1/tarmac/dashboard`, `/v1/tarmac/metrics`, `/v1/tarmac/budget`, `/v1/tarmac/explain/<req-id>`, `/v1/tarmac/pins`, `/v1/tarmac/nodes/<id>/drain`, `/v1/tarmac/leases`, `/v1/tarmac/join-token`, `/v1/tarmac/join`, `/v1/tarmac/reload`
+- **Observability & dashboard (`:8099`):** `/` (`/ui`) embedded dashboard, `/api/events` (SSE push), `/api/dashboard`, `/api/explain/<req-id>`, `/api/stats`, `/metrics` (Prometheus), `/health`, plus admin-authenticated `/api/admin/{auth,nodes/*,leases,unload,reload}`
 - **`llama-swap` compatibility (`:8092`):** `/running`, `/api/models/pause|resume|unload`, `/upstream/<model>/health`
 
 ---

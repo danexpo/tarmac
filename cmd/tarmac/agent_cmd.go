@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -189,11 +191,22 @@ func runUp(args []string) error {
 		}
 	}()
 
+	if adv := startDiscoveryAdvertiser(ctx, app, logger); adv != nil {
+		defer adv.Close()
+	}
+
 	mainSrv := &http.Server{Addr: cfg.Listen, Handler: app.server.Handler(), ReadHeaderTimeout: 15 * time.Second}
 	agentSrv := &http.Server{Addr: *agentListen, Handler: ag.Handler(), ReadHeaderTimeout: 15 * time.Second}
 	var statsSrv *http.Server
 	if cfg.StatsListen != "" && cfg.StatsListen != cfg.Listen {
-		statsSrv = &http.Server{Addr: cfg.StatsListen, Handler: app.server.StatsHandler(), ReadHeaderTimeout: 10 * time.Second}
+		sseCtx, sseCancel := context.WithCancel(context.Background())
+		statsSrv = &http.Server{
+			Addr:              cfg.StatsListen,
+			Handler:           app.server.StatsHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return sseCtx },
+		}
+		statsSrv.RegisterOnShutdown(sseCancel)
 		go func() { _ = statsSrv.ListenAndServe() }()
 	}
 
@@ -334,12 +347,16 @@ func runLease(args []string) error {
 		return enc.Encode(grant)
 	}
 
-	// Always release the lease on exit (normal, error, or Ctrl-C).
-	defer func() {
-		if delErr := c.doJSON(http.MethodDelete, "/v1/tarmac/leases/"+grant.LeaseID, nil, nil); delErr != nil {
-			fmt.Fprintf(os.Stderr, "tarmac lease: release %s failed: %v\n", grant.LeaseID, delErr)
-		}
-	}()
+	// Always release the lease on exit (normal, non-zero exit code, error, or Ctrl-C).
+	var releaseOnce sync.Once
+	releaseLease := func() {
+		releaseOnce.Do(func() {
+			if delErr := c.doJSON(http.MethodDelete, "/v1/tarmac/leases/"+grant.LeaseID, nil, nil); delErr != nil {
+				fmt.Fprintf(os.Stderr, "tarmac lease: release %s failed: %v\n", grant.LeaseID, delErr)
+			}
+		})
+	}
+	defer releaseLease()
 
 	// Wait cleanly if overlapping busy instances are draining (Invariant 1).
 	if !grant.Ready && len(grant.DrainingInstances) > 0 {
@@ -403,6 +420,7 @@ func runLease(args []string) error {
 			return runErr
 		}
 		if code != 0 {
+			releaseLease()
 			os.Exit(code)
 		}
 		return nil
@@ -418,6 +436,7 @@ func runLease(args []string) error {
 	}
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
+			releaseLease()
 			os.Exit(exitErr.ExitCode())
 		}
 		return err
