@@ -900,3 +900,38 @@ func TestRateLimitRejectsNegative(t *testing.T) {
 		t.Fatalf("expected unknown-field error, got %v", err)
 	}
 }
+
+func TestClientHintsValidation(t *testing.T) {
+	base := func(extra string) string {
+		return strings.Replace(designConfig,
+			`    quality_order: ["qwen4-v100-fnfl", "qwen4-pc-fnfl", "qwen4-pc-q4"]`,
+			`    quality_order: ["qwen4-v100-fnfl", "qwen4-pc-fnfl", "qwen4-pc-q4"]
+    client:
+`+extra, 1)
+	}
+	cases := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"bad_thinking_format", "      thinking_format: magic\n", "thinking_format"},
+		{"unknown_haiku", "      haiku_model: no-such-model\n", "haiku_model"},
+		{"bad_surface", "      surfaces: [vscode]\n", "unknown surface"},
+		{"dup_surface", "      surfaces: [pi, pi]\n", "duplicate surface"},
+		{"neg_max_out", "      max_output_tokens: -1\n", "max_output_tokens"},
+		{"neg_compact", "      auto_compact_window: -5\n", "auto_compact_window"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseCoordinatorConfigWithOptions([]byte(base(tc.extra)), t.TempDir(), LoadOptions{AllowMissingSecrets: true})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+	// Valid client block with AllowMissingSecrets succeeds without secret files on disk.
+	valid := base("      thinking_format: openai\n      haiku_model: deepseek-v4.1-flash-1017\n      surfaces: [pi, t3, claude]\n")
+	if _, err := ParseCoordinatorConfigWithOptions([]byte(valid), t.TempDir(), LoadOptions{AllowMissingSecrets: true}); err != nil {
+		t.Fatalf("expected valid client hints to parse, got %v", err)
+	}
+}

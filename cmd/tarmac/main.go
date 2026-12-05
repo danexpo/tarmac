@@ -63,6 +63,8 @@ func main() {
 		err = runReload(os.Args[2:])
 	case "env":
 		err = runEnv(os.Args[2:])
+	case "export":
+		err = runExport(os.Args[2:])
 	case "help", "-h", "--help":
 		printUsage()
 		return
@@ -82,6 +84,7 @@ func runValidate(args []string) error {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path to coordinator.yaml")
 	recipesDir := fs.String("recipes", "", "optional directory of recipe YAML files (flat or <node-id>/*.yaml)")
+	allowMissingSecrets := fs.Bool("allow-missing-secrets", false, "skip reading cluster_secret_file and api_keys[*].key_file from disk")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -89,7 +92,9 @@ func runValidate(args []string) error {
 		return fmt.Errorf("--config is required")
 	}
 
-	cfg, err := config.LoadCoordinatorConfig(*cfgPath)
+	cfg, err := config.LoadCoordinatorConfigWithOptions(*cfgPath, config.LoadOptions{
+		AllowMissingSecrets: *allowMissingSecrets,
+	})
 	if err != nil {
 		return err
 	}
@@ -122,7 +127,7 @@ Usage:
   tarmac up          --config <coordinator.yaml> --recipes <dir> [--node <id>]
   tarmac coordinator --config <coordinator.yaml> [--recipes <dir>]
   tarmac agent       --node <id> --coordinator <url> --cluster-key <file> --recipes <dir>
-  tarmac validate    --config <coordinator.yaml> [--recipes <dir>]
+  tarmac validate    --config <coordinator.yaml> [--recipes <dir>] [--allow-missing-secrets]
   tarmac bench       --model <id> [--recipe NAME] [--node ID] [--prompt-tokens 2048] [--output-tokens 128] [--runs 2] [--concurrency 1] [--write-priors DIR] [--json]
   tarmac gate        --model <id> [--recipe NAME] [--node ID] [--ref RECIPE[@NODE]] [--checks all|list] [--ledger PATH] [--note LABEL] [--json]
   tarmac gate diff   [--ledger PATH] [--model ID] [--recipe NAME] [--baseline ID] [--candidate ID] [--fail-on-regression] [--json]
@@ -138,6 +143,7 @@ Usage:
   tarmac drain       <node-id>
   tarmac undrain     <node-id>
   tarmac reload
-  tarmac env claude  --config <coordinator.yaml> --model <id>
+  tarmac env claude  (--config <coordinator.yaml> | --url URL) (--model <id> | --list)
+  tarmac export      <pi|t3|claude|inventory> --config <coordinator.yaml> [flags]
   tarmac version`)
 }

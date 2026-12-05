@@ -15,6 +15,7 @@ import (
 
 	"github.com/danexpo/tarmac/internal/config"
 	"github.com/danexpo/tarmac/internal/envelope"
+	"github.com/danexpo/tarmac/internal/export"
 	"github.com/danexpo/tarmac/internal/scheduler"
 	"github.com/danexpo/tarmac/internal/types"
 )
@@ -302,52 +303,54 @@ func runReload(args []string) error {
 	return c.doJSON(http.MethodPost, "/v1/tarmac/reload", nil, nil)
 }
 
-// runEnv outputs shell environment exports for coding agents (e.g., `eval "$(tarmac env claude --config ... --model qwen4)"`)
-// derived from the logical model's guaranteed envelope so scripts never hardcode window tables.
+// runEnv outputs shell environment exports for coding agents
+// (e.g., `eval "$(tarmac env claude --config ... --model qwen4)"` or
+// `eval "$(tarmac env claude --url http://coordinator:8092 --model qwen4)"`)
+// derived from the logical model's guaranteed envelope and optional client hints.
 func runEnv(args []string) error {
 	if len(args) < 1 || args[0] != "claude" {
-		return fmt.Errorf("usage: tarmac env claude --config <coordinator.yaml> --model <id>")
+		return fmt.Errorf("usage: tarmac env claude (--config <coordinator.yaml> | --url <URL>) (--model <id> | --list)")
 	}
 	fs := flag.NewFlagSet("env claude", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path to coordinator.yaml")
+	rawURL := fs.String("url", "", "coordinator URL (queries GET /v1/tarmac/catalog when --config is omitted)")
+	keyFile := fs.String("key-file", "", "API key file for --url mode (default $TARMAC_KEY_FILE)")
 	model := fs.String("model", "", "logical model ID or alias")
+	listOnly := fs.Bool("list", false, "print allowed model IDs one per line")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if *cfgPath == "" || *model == "" {
-		return fmt.Errorf("--config and --model are required")
-	}
-	cfg, err := config.LoadCoordinatorConfig(*cfgPath)
-	if err != nil {
-		return err
-	}
-	rm, ok := config.ResolveModel(cfg, *model)
-	if !ok {
-		return fmt.Errorf("unknown model %q", *model)
-	}
 
-	ctxTokens := rm.Envelope.Context
-	maxOut := 24576
-	if ctxTokens >= 262144 {
-		maxOut = 32768
-	}
-	if maxOut > ctxTokens/3 {
-		maxOut = ctxTokens / 3
-	}
-
-	fmt.Printf("export ANTHROPIC_MODEL=%q\n", *model)
-	fmt.Printf("export CLAUDE_CODE_MAX_CONTEXT_TOKENS=%d\n", ctxTokens)
-	fmt.Printf("export CLAUDE_CODE_MAX_OUTPUT_TOKENS=%d\n", maxOut)
-	if ctxTokens >= 120000 {
-		// Leave margin for one turn's tool output + max output below hard context limit.
-		compact := ctxTokens - maxOut - 6000
-		if compact >= 100000 {
-			fmt.Printf("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=%d\n", compact)
-		} else {
-			fmt.Println("unset CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+	var manifest export.ClaudeManifest
+	if *cfgPath != "" {
+		cfg, err := config.LoadCoordinatorConfigWithOptions(*cfgPath, config.LoadOptions{AllowMissingSecrets: true})
+		if err != nil {
+			return err
 		}
+		manifest = export.BuildClaudeManifest(cfg)
 	} else {
-		fmt.Println("unset CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+		c, err := newCLIClient(*rawURL, *keyFile)
+		if err != nil {
+			return err
+		}
+		if err := c.doJSON(http.MethodGet, "/v1/tarmac/catalog", nil, &manifest); err != nil {
+			return err
+		}
 	}
+
+	if *listOnly {
+		for _, id := range manifest.AllowedModels {
+			fmt.Println(id)
+		}
+		return nil
+	}
+	if *model == "" {
+		return fmt.Errorf("--model or --list is required")
+	}
+	entry, ok := manifest.Models[*model]
+	if !ok {
+		return fmt.Errorf("unknown model %q (allowed: %s)", *model, strings.Join(manifest.AllowedModels, ", "))
+	}
+	fmt.Print(export.FormatClaudeEnv(entry))
 	return nil
 }

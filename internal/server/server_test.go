@@ -209,3 +209,34 @@ func TestDashboardEndpointsAndSessionTracking(t *testing.T) {
 		t.Fatalf("expected 200 for admin on /v1/tarmac/dashboard, got %d", okRec.Code)
 	}
 }
+
+func TestCatalogEndpointAuthAndPayload(t *testing.T) {
+	srv, _ := newTestServer(t, "http://127.0.0.1:1")
+	h := srv.Handler()
+
+	// Missing auth -> 401
+	unauth := httptest.NewRecorder()
+	h.ServeHTTP(unauth, httptest.NewRequest(http.MethodGet, "/v1/tarmac/catalog", nil))
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth, got %d", unauth.Code)
+	}
+
+	// Data key -> 200 with allowed_models & models
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/tarmac/catalog", nil)
+	req.Header.Set("Authorization", "Bearer sk-swarm")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for data key on /v1/tarmac/catalog, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		AllowedModels []string               `json:"allowed_models"`
+		Models        map[string]interface{} `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid catalog json: %v", err)
+	}
+	if len(body.AllowedModels) == 0 || body.Models["qwen4"] == nil {
+		t.Fatalf("expected qwen4 in catalog, got %+v", body)
+	}
+}

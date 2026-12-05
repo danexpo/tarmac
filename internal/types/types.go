@@ -99,12 +99,30 @@ type Envelope struct {
 	Tools   bool `yaml:"tools" json:"tools"`
 }
 
+// ClientHints carries optional client-surface hints (Pi, Claude Code, T3,
+// inventory exports) that cannot be derived purely from guaranteed envelopes.
+// Every field is optional; omitted fields fall back to automatic derivation.
+type ClientHints struct {
+	Reasoning          *bool              `yaml:"reasoning,omitempty" json:"reasoning,omitempty"`
+	MaxOutputTokens    int                `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+	AutoCompactWindow  int                `yaml:"auto_compact_window,omitempty" json:"auto_compact_window,omitempty"`
+	ThinkingFormat     string             `yaml:"thinking_format,omitempty" json:"thinking_format,omitempty"`
+	ChatTemplateKwargs map[string]any     `yaml:"chat_template_kwargs,omitempty" json:"chat_template_kwargs,omitempty"`
+	ThinkingLevelMap   map[string]*string `yaml:"thinking_level_map,omitempty" json:"thinking_level_map,omitempty"`
+	HaikuModel         string             `yaml:"haiku_model,omitempty" json:"haiku_model,omitempty"`
+	Order              int                `yaml:"order,omitempty" json:"order,omitempty"`
+	Surfaces           []string           `yaml:"surfaces,omitempty" json:"surfaces,omitempty"`
+	Note               string             `yaml:"note,omitempty" json:"note,omitempty"`
+}
+
 // AliasSpec maps a backwards-compatible or specialized model ID onto a logical model.
 type AliasSpec struct {
-	PinRecipe        string   `yaml:"pin_recipe,omitempty" json:"pin_recipe,omitempty"`
-	ContextOverride  int      `yaml:"context_override,omitempty" json:"context_override,omitempty"`
-	PriorityOverride Priority `yaml:"priority_override,omitempty" json:"priority_override,omitempty"`
-	ExtraRecipes     []string `yaml:"extra_recipes,omitempty" json:"extra_recipes,omitempty"`
+	DisplayName      string       `yaml:"display_name,omitempty" json:"display_name,omitempty"`
+	PinRecipe        string       `yaml:"pin_recipe,omitempty" json:"pin_recipe,omitempty"`
+	ContextOverride  int          `yaml:"context_override,omitempty" json:"context_override,omitempty"`
+	PriorityOverride Priority     `yaml:"priority_override,omitempty" json:"priority_override,omitempty"`
+	ExtraRecipes     []string     `yaml:"extra_recipes,omitempty" json:"extra_recipes,omitempty"`
+	Client           *ClientHints `yaml:"client,omitempty" json:"client,omitempty"`
 }
 
 // ModelSpec defines a logical model in coordinator.yaml.
@@ -118,7 +136,8 @@ type ModelSpec struct {
 	// FallbackModels lists other models (primary IDs or aliases), in order, that the
 	// proxy may cascade to when this model cannot be scheduled or fails before the
 	// first byte reaches the client.
-	FallbackModels []string `yaml:"fallback_models,omitempty" json:"fallback_models,omitempty"`
+	FallbackModels []string     `yaml:"fallback_models,omitempty" json:"fallback_models,omitempty"`
+	Client         *ClientHints `yaml:"client,omitempty" json:"client,omitempty"`
 }
 
 // RecipeCapabilities describes what one concrete placement recipe can serve.

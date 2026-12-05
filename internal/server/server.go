@@ -9,6 +9,7 @@ import (
 
 	"github.com/danexpo/tarmac/internal/config"
 	"github.com/danexpo/tarmac/internal/discovery"
+	"github.com/danexpo/tarmac/internal/export"
 	"github.com/danexpo/tarmac/internal/proxy"
 	"github.com/danexpo/tarmac/internal/scheduler"
 	"github.com/danexpo/tarmac/internal/types"
@@ -79,6 +80,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Tarmac Control & Observability Plane
 	mux.HandleFunc("/v1/tarmac/status", s.handleStatus)
+	mux.HandleFunc("/v1/tarmac/catalog", s.handleCatalog)
 	mux.HandleFunc("/v1/tarmac/dashboard", s.handleAdminDashboardAPI)
 	mux.HandleFunc("/v1/tarmac/metrics", s.handleAdminMetrics)
 	mux.HandleFunc("/v1/tarmac/budget", s.handleBudget)
@@ -485,6 +487,32 @@ func (s *Server) handleBudget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method must be GET"})
+		return
+	}
+	key, ok := s.requireAuth(w, r, false)
+	if !ok {
+		return
+	}
+	cfg := s.Store.Get()
+	full := export.BuildClaudeManifest(cfg)
+	filtered := export.ClaudeManifest{
+		AllowedModels: make([]string, 0, len(full.AllowedModels)),
+		Models:        make(map[string]export.ClaudeModelEntry, len(full.Models)),
+	}
+	for _, id := range full.AllowedModels {
+		rm, found := config.ResolveModel(cfg, id)
+		if !found || !config.AllowResolved(key, rm) {
+			continue
+		}
+		filtered.AllowedModels = append(filtered.AllowedModels, id)
+		filtered.Models[id] = full.Models[id]
+	}
+	writeJSON(w, http.StatusOK, filtered)
 }
 
 func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {

@@ -186,8 +186,12 @@ tarmac pin <model> <recipe|@node|recipe@node>      # Pin a logical model
 tarmac unpin <model>                               # Clear a model pin
 tarmac drain <node-id> / tarmac undrain <node-id>  # Maintenance drain / undrain
 tarmac reload                                      # Zero-downtime hot-reload of coordinator.yaml
-tarmac env claude --config <yaml> --model <id>     # Print Claude Code context env vars for a model
-tarmac validate --config <yaml> [--recipes <dir>]  # Validate coordinator config & recipes
+tarmac env claude (--config <yaml> | --url URL) (--model <id> | --list)
+                                                   # Print Claude Code context/haiku env vars or allowlist
+tarmac export <pi|t3|claude|inventory> --config <yaml> [flags]
+                                                   # Generate Pi models.json, T3 customModels, Claude manifest, or fleet inventory
+tarmac validate --config <yaml> [--recipes <dir>] [--allow-missing-secrets]
+                                                   # Validate coordinator config & recipes
 tarmac version                                     # Print build info
 ```
 
@@ -197,7 +201,7 @@ tarmac version                                     # Print build info
 
 - **Data plane (`:8092`):** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/responses` (stateless), `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
 - **Services (`:8092`):** `/upstream/<service>/*` (HTTP + WebSocket passthrough with on-demand startup)
-- **Control plane (`:8092`, admin key):** `/v1/tarmac/status`, `/v1/tarmac/dashboard`, `/v1/tarmac/metrics`, `/v1/tarmac/budget`, `/v1/tarmac/explain/<req-id>`, `/v1/tarmac/pins`, `/v1/tarmac/nodes/<id>/drain`, `/v1/tarmac/leases`, `/v1/tarmac/join-token`, `/v1/tarmac/join`, `/v1/tarmac/reload`
+- **Control plane (`:8092`, admin key):** `/v1/tarmac/status`, `/v1/tarmac/catalog` (any valid key), `/v1/tarmac/dashboard`, `/v1/tarmac/metrics`, `/v1/tarmac/budget`, `/v1/tarmac/explain/<req-id>`, `/v1/tarmac/pins`, `/v1/tarmac/nodes/<id>/drain`, `/v1/tarmac/leases`, `/v1/tarmac/join-token`, `/v1/tarmac/join`, `/v1/tarmac/reload`
 - **Observability & dashboard (`:8099`):** `/` (`/ui`) embedded dashboard, `/api/events` (SSE push), `/api/dashboard`, `/api/explain/<req-id>`, `/api/stats`, `/metrics` (Prometheus), `/health`, plus admin-authenticated `/api/admin/{auth,nodes/*,leases,unload,reload}`
 - **`llama-swap` compatibility (`:8092`):** `/running`, `/api/models/pause|resume|unload`, `/upstream/<model>/health`
 

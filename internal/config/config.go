@@ -115,14 +115,28 @@ func DefaultSchedulerConfig() SchedulerConfig {
 	}
 }
 
+// LoadOptions controls optional behavior when loading coordinator.yaml.
+type LoadOptions struct {
+	// AllowMissingSecrets skips reading cluster_secret_file and api_keys[*].key_file
+	// from disk while still validating all other fields (useful for offline
+	// validation, CI checks, and client config exports on workstations without
+	// production secrets).
+	AllowMissingSecrets bool
+}
+
 // LoadCoordinatorConfig reads and validates coordinator.yaml. Relative secret
 // and state paths resolve against the config file's directory.
 func LoadCoordinatorConfig(path string) (*CoordinatorConfig, error) {
+	return LoadCoordinatorConfigWithOptions(path, LoadOptions{})
+}
+
+// LoadCoordinatorConfigWithOptions reads and validates coordinator.yaml using opts.
+func LoadCoordinatorConfigWithOptions(path string, opts LoadOptions) (*CoordinatorConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read coordinator config: %w", err)
 	}
-	cfg, err := ParseCoordinatorConfig(data, filepath.Dir(path))
+	cfg, err := ParseCoordinatorConfigWithOptions(data, filepath.Dir(path), opts)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -133,6 +147,11 @@ func LoadCoordinatorConfig(path string) (*CoordinatorConfig, error) {
 // Unknown keys are rejected so typos fail loudly. Relative key_file,
 // cluster_secret_file and state_dir paths resolve against baseDir.
 func ParseCoordinatorConfig(data []byte, baseDir string) (*CoordinatorConfig, error) {
+	return ParseCoordinatorConfigWithOptions(data, baseDir, LoadOptions{})
+}
+
+// ParseCoordinatorConfigWithOptions decodes and validates coordinator.yaml content using opts.
+func ParseCoordinatorConfigWithOptions(data []byte, baseDir string, opts LoadOptions) (*CoordinatorConfig, error) {
 	cfg := &CoordinatorConfig{Scheduler: DefaultSchedulerConfig()}
 	if err := decodeStrict(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse coordinator config: %w", err)
@@ -144,16 +163,18 @@ func ParseCoordinatorConfig(data []byte, baseDir string) (*CoordinatorConfig, er
 	if strings.TrimSpace(cfg.ClusterSecretFile) == "" {
 		return nil, errors.New("cluster_secret_file is required (session/prefix hashes are keyed by it)")
 	}
-	secret, err := readSecretFile(baseDir, cfg.ClusterSecretFile)
-	if err != nil {
-		return nil, fmt.Errorf("cluster_secret_file: %w", err)
+	if !opts.AllowMissingSecrets {
+		secret, err := readSecretFile(baseDir, cfg.ClusterSecretFile)
+		if err != nil {
+			return nil, fmt.Errorf("cluster_secret_file: %w", err)
+		}
+		cfg.ClusterSecret = []byte(secret)
 	}
-	cfg.ClusterSecret = []byte(secret)
 	if cfg.StateDir != "" {
 		cfg.StateDir = resolvePath(baseDir, cfg.StateDir)
 	}
 
-	if err := cfg.resolveAndValidateKeys(baseDir); err != nil {
+	if err := cfg.resolveAndValidateKeys(baseDir, opts.AllowMissingSecrets); err != nil {
 		return nil, err
 	}
 	if err := cfg.Scheduler.validate(); err != nil {
@@ -210,7 +231,7 @@ func validPriority(p types.Priority) bool {
 	return false
 }
 
-func (cfg *CoordinatorConfig) resolveAndValidateKeys(baseDir string) error {
+func (cfg *CoordinatorConfig) resolveAndValidateKeys(baseDir string, allowMissingSecrets bool) error {
 	if len(cfg.APIKeys) == 0 {
 		return errors.New("api_keys: at least one key is required")
 	}
@@ -230,15 +251,17 @@ func (cfg *CoordinatorConfig) resolveAndValidateKeys(baseDir string) error {
 		if strings.TrimSpace(k.KeyFile) == "" {
 			return fmt.Errorf("api_keys[%s]: key_file is required", k.Name)
 		}
-		secret, err := readSecretFile(baseDir, k.KeyFile)
-		if err != nil {
-			return fmt.Errorf("api_keys[%s]: %w", k.Name, err)
+		if !allowMissingSecrets {
+			secret, err := readSecretFile(baseDir, k.KeyFile)
+			if err != nil {
+				return fmt.Errorf("api_keys[%s]: %w", k.Name, err)
+			}
+			k.Key = secret
+			if other, dup := values[secret]; dup {
+				return fmt.Errorf("api_keys[%s]: key value is identical to key %q", k.Name, other)
+			}
+			values[secret] = k.Name
 		}
-		k.Key = secret
-		if other, dup := values[secret]; dup {
-			return fmt.Errorf("api_keys[%s]: key value is identical to key %q", k.Name, other)
-		}
-		values[secret] = k.Name
 
 		if k.Scope != ScopeData && k.Scope != ScopeAdmin {
 			return fmt.Errorf("api_keys[%s]: scope %q is invalid (want %q or %q)", k.Name, k.Scope, ScopeData, ScopeAdmin)
@@ -352,7 +375,66 @@ func (cfg *CoordinatorConfig) validateModels() error {
 		}
 		cfg.Models[id] = m
 	}
+	if err := cfg.validateClientHints(ids, owner); err != nil {
+		return err
+	}
 	return cfg.validateFallbacks(ids, owner)
+}
+
+func (cfg *CoordinatorConfig) validateClientHints(ids []string, owner map[string]string) error {
+	for _, id := range ids {
+		m := cfg.Models[id]
+		if err := validateOneClientHints(fmt.Sprintf("models[%s].client", id), m.Client, owner); err != nil {
+			return err
+		}
+		aliases := make([]string, 0, len(m.Aliases))
+		for a := range m.Aliases {
+			aliases = append(aliases, a)
+		}
+		sort.Strings(aliases)
+		for _, a := range aliases {
+			al := m.Aliases[a]
+			if err := validateOneClientHints(fmt.Sprintf("models[%s].aliases[%s].client", id, a), al.Client, owner); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateOneClientHints(where string, h *types.ClientHints, owner map[string]string) error {
+	if h == nil {
+		return nil
+	}
+	if h.MaxOutputTokens < 0 {
+		return fmt.Errorf("%s: max_output_tokens must be >= 0", where)
+	}
+	if h.AutoCompactWindow < 0 {
+		return fmt.Errorf("%s: auto_compact_window must be >= 0", where)
+	}
+	switch h.ThinkingFormat {
+	case "", "openai", "chat-template":
+	default:
+		return fmt.Errorf("%s: thinking_format %q is invalid (want \"openai\" or \"chat-template\")", where, h.ThinkingFormat)
+	}
+	if h.HaikuModel != "" {
+		if _, ok := owner[h.HaikuModel]; !ok {
+			return fmt.Errorf("%s: haiku_model %q is not a defined model or alias", where, h.HaikuModel)
+		}
+	}
+	seen := make(map[string]bool, len(h.Surfaces))
+	for _, s := range h.Surfaces {
+		switch s {
+		case "pi", "t3", "claude":
+		default:
+			return fmt.Errorf("%s: unknown surface %q (want pi, t3, or claude)", where, s)
+		}
+		if seen[s] {
+			return fmt.Errorf("%s: duplicate surface %q", where, s)
+		}
+		seen[s] = true
+	}
+	return nil
 }
 
 // validateFallbacks checks fallback_models once every model ID and alias is known:
