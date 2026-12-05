@@ -139,6 +139,9 @@ func (e *Engine) UnloadInstance(nodeID, instID string) error {
 	if !ok || inst.Status == types.InstanceFailed {
 		return fmt.Errorf("instance %q is not loaded on node %q", instID, nodeID)
 	}
+	if inst.Status == types.InstanceStarting {
+		return fmt.Errorf("instance %q is still starting; wait until ready before unloading", instID)
+	}
 	if inst.InFlight > 0 {
 		return fmt.Errorf("busy (%d in flight)", inst.InFlight)
 	}
@@ -156,6 +159,11 @@ func (e *Engine) UnloadInstance(nodeID, instID string) error {
 	}
 
 	delete(n.Instances, instID)
+	for resID, res := range n.PendingReservations {
+		if res.Recipe == inst.Recipe {
+			delete(n.PendingReservations, resID)
+		}
+	}
 	if nd := e.ensureNodeDesiredLocked(nodeID); nd != nil {
 		delete(nd.instances, instID)
 		e.bumpDesiredLocked(nodeID)
@@ -286,6 +294,13 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 		}
 
 		recipe := node.AvailableRecipes[obs.Recipe]
+		di, hasD := nd.instances[obs.InstanceID]
+		// If the coordinator removed this managed instance from desired state (e.g. via UnloadInstance
+		// or RequestLease), never let a stale in-flight heartbeat revive it as InstanceReady.
+		obsStatus := obs.Status
+		if !adopting && !hasD && recipe.Lifecycle.Driver != "external" && obsStatus != types.InstanceFailed {
+			obsStatus = types.InstanceDraining
+		}
 		inst, ok := node.Instances[obs.InstanceID]
 		if !ok {
 			slots := obs.SlotsTotal
@@ -298,7 +313,7 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 				Recipe:                   obs.Recipe,
 				Model:                    firstNonEmpty(obs.Model, recipe.Model),
 				Service:                  firstNonEmpty(obs.Service, recipe.Service),
-				Status:                   obs.Status,
+				Status:                   obsStatus,
 				Port:                     obs.Port,
 				UpstreamURL:              obs.UpstreamURL,
 				AllocatedGPUs:            append([]string(nil), obs.GPUs...),
@@ -310,18 +325,18 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 				SlotsTotal:               slots,
 				InteractiveReservedSlots: recipe.Capabilities.InteractiveReservedSlots,
 			}
-			if di, hasD := nd.instances[obs.InstanceID]; hasD {
+			if hasD {
 				inst.SpeculativeUnused = di.Speculative
 			}
 			node.Instances[obs.InstanceID] = inst
-			if obs.Status == types.InstanceReady {
+			if obsStatus == types.InstanceReady {
 				anyBecameReady = true
 			}
 		} else {
 			prevStatus := inst.Status
-			// Preserve coordinator-set InstanceDraining while in-flight turns finish.
-			if inst.Status != types.InstanceDraining || obs.Status == types.InstanceFailed {
-				inst.Status = obs.Status
+			// Preserve coordinator-set InstanceDraining while in-flight turns finish or stop propagates.
+			if inst.Status != types.InstanceDraining || obsStatus == types.InstanceFailed {
+				inst.Status = obsStatus
 			}
 			if obs.Port > 0 {
 				inst.Port = obs.Port
@@ -585,6 +600,16 @@ func (e *Engine) RequestLease(req LeaseRequest) (LeaseGrant, error) {
 		} else {
 			inst.Status = types.InstanceDraining
 			drainingBusy = append(drainingBusy, id)
+		}
+	}
+
+	// Clear any pending start reservations whose GPUs overlap the new lease so they cannot wedge the node.
+	for resID, res := range node.PendingReservations {
+		for _, p := range res.GPUs {
+			if wantGPU[p] {
+				delete(node.PendingReservations, resID)
+				break
+			}
 		}
 	}
 

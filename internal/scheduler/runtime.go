@@ -65,7 +65,17 @@ func (e *Engine) Wait(ctx context.Context, reqID string) (types.Plan, error) {
 		e.mu.Unlock()
 		return plan, nil
 	case <-ctx.Done():
-		e.CancelQueued(reqID)
+		// If drainQueueLocked already dequeued reqID and delivered a plan into ch
+		// concurrently with ctx.Done(), release its reserved slot so InFlight never leaks.
+		if !e.CancelQueued(reqID) {
+			select {
+			case plan := <-ch:
+				if plan.Action == types.ActionRoute {
+					e.Complete(reqID, CompletionObs{Failed: true})
+				}
+			default:
+			}
+		}
 		return types.Plan{}, ctx.Err()
 	}
 }

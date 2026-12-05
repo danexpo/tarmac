@@ -29,7 +29,7 @@ import (
 func runAgent(args []string) error {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	nodeID := fs.String("node", "", "node ID (default: lowercase hostname)")
-	coordURL := fs.String("coordinator", "http://127.0.0.1:8090", "coordinator base URL")
+	coordURL := fs.String("coordinator", "http://127.0.0.1:8092", "coordinator base URL")
 	clusterKeyFile := fs.String("cluster-key", "", "path to cluster secret file")
 	recipesDir := fs.String("recipes", "", "directory of node-local recipe YAML files")
 	listenAddr := fs.String("listen", "127.0.0.1:8190", "agent data-plane proxy listen address")
@@ -207,7 +207,12 @@ func runUp(args []string) error {
 			BaseContext:       func(net.Listener) context.Context { return sseCtx },
 		}
 		statsSrv.RegisterOnShutdown(sseCancel)
-		go func() { _ = statsSrv.ListenAndServe() }()
+		go func() {
+			logger.Printf("stats listening on %s", statsSrv.Addr)
+			if err := statsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Printf("stats server error: %v", err)
+			}
+		}()
 	}
 
 	errCh := make(chan error, 2)

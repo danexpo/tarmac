@@ -46,12 +46,13 @@ type Config struct {
 }
 
 type managedInstance struct {
-	handle    lifecycle.Handle
-	recipe    types.RecipeSpec
-	status    types.InstanceStatus
-	lastErr   string
-	jsonPrev  telemetry.JSONDelta
-	llamaPrev telemetry.LlamaCppDelta
+	handle      lifecycle.Handle
+	recipe      types.RecipeSpec
+	status      types.InstanceStatus
+	lastErr     string
+	cancelStart context.CancelFunc
+	jsonPrev    telemetry.JSONDelta
+	llamaPrev   telemetry.LlamaCppDelta
 }
 
 // Agent runs on each GPU host: probes local hardware, reconciles coordinator DesiredState
@@ -639,12 +640,20 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 	}
 
 	var toStop []lifecycle.Handle
+	var toCancel []context.CancelFunc
 	for id, mi := range a.instances {
 		if mi.handle.Driver == lifecycle.DriverExternal {
 			continue // external services are discovered & tracked by probeExternalRecipes
 		}
 		if _, wanted := wantByID[id]; !wanted {
-			toStop = append(toStop, mi.handle)
+			if mi.cancelStart != nil {
+				toCancel = append(toCancel, mi.cancelStart)
+			}
+			// Only enqueue Stop for handles that have actually bound a PID or systemd unit;
+			// in-flight starts are stopped via context cancellation and post-Start cleanup below.
+			if mi.status != types.InstanceStarting || mi.handle.PID > 0 || mi.handle.UnitName != "" {
+				toStop = append(toStop, mi.handle)
+			}
 			delete(a.instances, id)
 		}
 	}
@@ -653,6 +662,8 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 		di         types.DesiredInstance
 		rec        types.RecipeSpec
 		gpuIndices []int
+		startCtx   context.Context
+		cancel     context.CancelFunc
 	}
 	var toStart []startJob
 	gpuIndexByPCI := make(map[string]int, len(a.lastGPUs))
@@ -675,32 +686,45 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 				indices = append(indices, idx)
 			}
 		}
+		startCtx, startCancel := context.WithCancel(ctx)
 		a.instances[di.InstanceID] = &managedInstance{
 			handle: lifecycle.Handle{
-				InstanceID: di.InstanceID,
-				Recipe:     di.Recipe,
-				Driver:     rec.Lifecycle.Driver,
-				Port:       di.Port,
-				GPUs:       append([]string(nil), di.GPUs...),
-				StartedAt:  time.Now(),
+				InstanceID:   di.InstanceID,
+				Recipe:       di.Recipe,
+				Driver:       rec.Lifecycle.Driver,
+				Port:         di.Port,
+				GPUs:         append([]string(nil), di.GPUs...),
+				StartedAt:    time.Now(),
+				StopTimeoutS: rec.Lifecycle.StopTimeoutS,
 			},
-			recipe: rec,
-			status: types.InstanceStarting,
+			recipe:      rec,
+			status:      types.InstanceStarting,
+			cancelStart: startCancel,
 		}
-		toStart = append(toStart, startJob{di: di, rec: rec, gpuIndices: indices})
+		toStart = append(toStart, startJob{di: di, rec: rec, gpuIndices: indices, startCtx: startCtx, cancel: startCancel})
 	}
 	a.persistStateLocked()
 	a.mu.Unlock()
 
+	for _, cancel := range toCancel {
+		cancel()
+	}
+
 	// Stop unwanted instances synchronously before launching replacements so VRAM is released cleanly.
 	for _, h := range toStop {
-		stopCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		stopTimeout := 30 * time.Second
+		if h.StopTimeoutS > 0 {
+			if custom := time.Duration(h.StopTimeoutS)*time.Second + 15*time.Second; custom > stopTimeout {
+				stopTimeout = custom
+			}
+		}
+		stopCtx, cancel := context.WithTimeout(ctx, stopTimeout)
 		if err := a.mgr.Stop(stopCtx, h); err != nil {
 			a.logger.Printf("stop %s (%s): %v", h.InstanceID, h.Recipe, err)
 		}
 		cancel()
 	}
-	if len(toStop) > 0 {
+	if len(toStop) > 0 || len(toCancel) > 0 {
 		a.triggerHeartbeat()
 	}
 
@@ -708,6 +732,7 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 	for _, job := range toStart {
 		job := job
 		go func() {
+			defer job.cancel()
 			spec := lifecycle.StartSpec{
 				InstanceID: job.di.InstanceID,
 				Recipe:     job.rec,
@@ -715,10 +740,11 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 				GPUs:       job.di.GPUs,
 				GPUIndices: job.gpuIndices,
 			}
-			handle, err := a.mgr.Start(ctx, spec)
+			handle, err := a.mgr.Start(job.startCtx, spec)
 			a.mu.Lock()
 			mi, stillTracked := a.instances[job.di.InstanceID]
 			if stillTracked {
+				mi.cancelStart = nil
 				if err != nil {
 					mi.status = types.InstanceFailed
 					mi.lastErr = err.Error()
@@ -732,6 +758,14 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 				a.persistStateLocked()
 			}
 			a.mu.Unlock()
+			// If the instance was removed while Start was finishing, stop the engine immediately so it is never orphaned.
+			if !stillTracked && err == nil {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				if serr := a.mgr.Stop(stopCtx, handle); serr != nil {
+					a.logger.Printf("stop orphaned %s (%s): %v", handle.InstanceID, handle.Recipe, serr)
+				}
+				cancel()
+			}
 			a.triggerHeartbeat()
 		}()
 	}

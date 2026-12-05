@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,5 +190,63 @@ func TestReapExpiredLeasesHonorsTTLAndRestoresPrevious(t *testing.T) {
 	ds := eng.DesiredState("node-cuda")
 	if len(ds.Instances) != 1 || ds.Instances[0].Recipe != "qwen4-v100-fnfl" {
 		t.Fatalf("expected qwen4-v100-fnfl restored after TTL expiry, got %+v", ds.Instances)
+	}
+}
+
+func TestUnloadRefusesStartingAndStaleHeartbeatCannotRevive(t *testing.T) {
+	now := time.Date(2026, 12, 4, 22, 55, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	eng := NewEngine(st, DefaultPolicy())
+
+	// Seed a starting instance via heartbeat.
+	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID: "node-cuda",
+		GPUs:   st.Nodes["node-cuda"].GPUs,
+		ObservedInstances: []types.ObservedInstance{
+			{
+				InstanceID: "inst_starting", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
+				Status: types.InstanceStarting, GPUs: []string{"0000:01:00.0", "0000:02:00.0"},
+			},
+		},
+	})
+	if err := eng.UnloadInstance("node-cuda", "inst_starting"); err == nil || !strings.Contains(err.Error(), "starting") {
+		t.Fatalf("expected UnloadInstance to refuse starting instance, got %v", err)
+	}
+
+	// Mark it ready, then unload it cleanly.
+	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID: "node-cuda",
+		GPUs:   st.Nodes["node-cuda"].GPUs,
+		ObservedInstances: []types.ObservedInstance{
+			{
+				InstanceID: "inst_starting", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
+				Status: types.InstanceReady, GPUs: []string{"0000:01:00.0", "0000:02:00.0"},
+			},
+		},
+	})
+	if err := eng.UnloadInstance("node-cuda", "inst_starting"); err != nil {
+		t.Fatalf("UnloadInstance ready failed: %v", err)
+	}
+
+	// A stale in-flight heartbeat arriving before the agent finishes stopping must NOT revive it as Ready.
+	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID: "node-cuda",
+		GPUs:   st.Nodes["node-cuda"].GPUs,
+		ObservedInstances: []types.ObservedInstance{
+			{
+				InstanceID: "inst_starting", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
+				Status: types.InstanceReady, GPUs: []string{"0000:01:00.0", "0000:02:00.0"},
+			},
+		},
+	})
+	for _, n := range eng.StatusSnapshot().Nodes {
+		if n.ID != "node-cuda" {
+			continue
+		}
+		for _, inst := range n.Instances {
+			if inst.ID == "inst_starting" && inst.Status == types.InstanceReady {
+				t.Fatalf("stale heartbeat revived unloaded instance as Ready!")
+			}
+		}
 	}
 }

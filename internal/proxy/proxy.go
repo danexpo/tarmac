@@ -398,7 +398,8 @@ func (h *Handler) cascadeFallbacks(
 		hdr.Set(HeaderModel, fbRM.ModelID)
 		hdr.Set(HeaderFallbackFrom, req.RequestedModel)
 		tried = append(tried, name)
-		res := h.dispatch(w, r, proto, body, fbReq, fmt.Sprintf("%s_fb%d", baseID, len(tried)), meas, reqStart, hdr)
+		fbBody := rewriteModelInBody(body, fbRM.ModelID)
+		res := h.dispatch(w, r, proto, fbBody, fbReq, fmt.Sprintf("%s_fb%d", baseID, len(tried)), meas, reqStart, hdr)
 		if res.fail == nil || !res.fail.cascade {
 			return res
 		}
@@ -409,6 +410,25 @@ func (h *Handler) cascadeFallbacks(
 		primary.fail = &f
 	}
 	return primary
+}
+
+// rewriteModelInBody replaces the top-level JSON "model" field with modelID so
+// multi-model upstreams (vLLM, Ollama, cloud gateways) recognize fallback requests.
+func rewriteModelInBody(body []byte, modelID string) []byte {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return body
+	}
+	encoded, err := json.Marshal(modelID)
+	if err != nil {
+		return body
+	}
+	obj["model"] = encoded
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 // forwardOutcome reports what forwardRequest delivered to the client.

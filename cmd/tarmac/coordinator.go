@@ -443,12 +443,31 @@ func runCoordinator(args []string) error {
 }
 
 func startDiscoveryAdvertiser(ctx context.Context, app *coordinatorApp, logger *log.Logger) *discovery.Advertiser {
+	if strings.TrimSpace(os.Getenv("TARMAC_NO_DISCOVERY")) == "1" {
+		return nil
+	}
 	cfg := app.store.Get()
 	if cfg == nil {
 		return nil
 	}
+	// Never advertise a loopback-only coordinator onto the LAN: remote joiners
+	// would dial their own localhost.
+	if host, _, err := net.SplitHostPort(cfg.Listen); err == nil {
+		h := strings.ToLower(strings.TrimSpace(host))
+		if h == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
 	adv, err := discovery.NewAdvertiser(discovery.AdvertiserConfig{
-		Secret: string(cfg.ClusterSecret),
+		SecretFunc: func() string {
+			if cur := app.store.Get(); cur != nil {
+				return string(cur.ClusterSecret)
+			}
+			return string(cfg.ClusterSecret)
+		},
 		Logger: logger,
 		Info: func() discovery.Announcement {
 			cur := app.store.Get()

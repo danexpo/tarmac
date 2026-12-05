@@ -146,7 +146,7 @@ func parseJoinFlags(args []string) (joinOptions, error) {
 	fs.BoolVar(&o.Mint, "mint", false, "mint a one-time join token on the coordinator (needs an admin key)")
 	fs.DurationVar(&o.TTL, "ttl", discovery.DefaultJoinTTL, "--mint: token lifetime (max 24h)")
 	fs.IntVar(&o.Uses, "uses", discovery.DefaultMaxUses, "--mint: how many hosts may join with the token")
-	fs.StringVar(&o.URL, "url", "", "--mint: coordinator URL (default $TARMAC_URL or http://127.0.0.1:8090)")
+	fs.StringVar(&o.URL, "url", "", "--mint: coordinator URL (default $TARMAC_URL or http://127.0.0.1:8092)")
 	fs.StringVar(&o.KeyFile, "key-file", "", "--mint: admin API key file (default $TARMAC_KEY_FILE)")
 
 	fs.StringVar(&o.Token, "token", "", "join token (tmj_...) from `tarmac join --mint`")
@@ -331,6 +331,24 @@ func runJoinToken(ctx context.Context, o joinOptions, out io.Writer, probe gpuPr
 
 	fmt.Fprintf(out, "tarmac join — GPU agent node %q into %s\n\n", o.Node, absDir)
 
+	// 1b. Prepare target directories BEFORE spending the single-use join token so a
+	// permission or read-only filesystem error never burns the token.
+	if err := os.MkdirAll(absDir, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w (the join token was not used)", absDir, err)
+	}
+	for _, d := range []string{"secrets", "state"} {
+		p := filepath.Join(absDir, d)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			return fmt.Errorf("create %s: %w (the join token was not used)", p, err)
+		}
+		if err := os.Chmod(p, 0o700); err != nil {
+			return fmt.Errorf("chmod %s: %w (the join token was not used)", p, err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(absDir, "recipes"), 0o755); err != nil {
+		return fmt.Errorf("create recipes dir: %w (the join token was not used)", err)
+	}
+
 	// 2. Find the coordinator.
 	coord, wantFP := o.Coordinator, o.Fingerprint
 	if coord == "" {
@@ -341,6 +359,9 @@ func runJoinToken(ctx context.Context, o joinOptions, out io.Writer, probe gpuPr
 		coord = strings.TrimRight(peer.URL, "/")
 		if wantFP == "" {
 			wantFP = peer.Fingerprint
+		}
+		if strings.HasPrefix(coord, "http://") {
+			fmt.Fprintf(out, "note: discovered %s over plain HTTP — pass --coordinator https://... on untrusted networks\n", coord)
 		}
 	}
 
@@ -379,22 +400,7 @@ func runJoinToken(ctx context.Context, o joinOptions, out io.Writer, probe gpuPr
 	}
 	profile, recipe := starterRecipe(gpus)
 
-	// 5. Write: directories, then the key and recipe atomically.
-	if err := os.MkdirAll(absDir, 0o755); err != nil {
-		return fmt.Errorf("create %s: %w", absDir, err)
-	}
-	for _, d := range []string{"secrets", "state"} {
-		p := filepath.Join(absDir, d)
-		if err := os.MkdirAll(p, 0o700); err != nil {
-			return fmt.Errorf("create %s: %w", p, err)
-		}
-		if err := os.Chmod(p, 0o700); err != nil {
-			return fmt.Errorf("chmod %s: %w", p, err)
-		}
-	}
-	if err := os.MkdirAll(filepath.Join(absDir, "recipes"), 0o755); err != nil {
-		return fmt.Errorf("create recipes dir: %w", err)
-	}
+	// 5. Write the key and recipe atomically (directories were verified before redeeming the token).
 	keyPath := filepath.Join(absDir, "secrets", "cluster.key")
 	if err := writeFileAtomic(keyPath, []byte(secret+"\n"), 0o600); err != nil {
 		return err
@@ -425,12 +431,16 @@ func runJoinToken(ctx context.Context, o joinOptions, out io.Writer, probe gpuPr
 	}
 	fmt.Fprintln(out, "Next steps")
 	fmt.Fprintf(out, "  1. Edit %s: set the real llama-server and .gguf paths.\n", recipePath)
+	dataHost := outboundIPForURL(agentCoord)
+	if dataHost == "" {
+		dataHost = advertisedHost(o.Node)
+	}
 	fmt.Fprintf(out, "  2. Start the agent:\n       tarmac agent --node %s --coordinator %s \\\n"+
 		"         --cluster-key %s --recipes %s \\\n"+
 		"         --listen %s --data-addr http://%s \\\n"+
 		"         --state %s\n",
 		o.Node, agentCoord, shellQuote(keyPath), shellQuote(p("recipes")),
-		joinAgentListen, net.JoinHostPort(advertisedHost(o.Node), joinAgentDataPort),
+		joinAgentListen, net.JoinHostPort(dataHost, joinAgentDataPort),
 		shellQuote(p(filepath.Join("state", "agent-"+o.Node+".json"))))
 	fmt.Fprintf(out, "  3. Dashboard (on the coordinator): %s\n", dashboardURL(agentCoord))
 	return nil
@@ -498,4 +508,31 @@ func redeemJoinToken(ctx context.Context, coord, token, node string) (discovery.
 		return resp, fmt.Errorf("decode join response: %w", err)
 	}
 	return resp, nil
+}
+
+// outboundIPForURL resolves the local LAN IPv4 address used to reach rawURL's
+// host (via a zero-packet UDP route lookup), returning "" for loopback or
+// unresolvable targets so the caller can fall back to hostname.
+func outboundIPForURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		port = "8092"
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return ""
+	}
+	conn, err := net.DialTimeout("udp4", net.JoinHostPort(host, port), 500*time.Millisecond)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	if la, ok := conn.LocalAddr().(*net.UDPAddr); ok && la.IP != nil && !la.IP.IsLoopback() {
+		return la.IP.String()
+	}
+	return ""
 }

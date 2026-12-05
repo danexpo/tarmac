@@ -7,9 +7,16 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/danexpo/tarmac/internal/types"
+)
+
+var (
+	appleStaticOnce  sync.Once
+	appleStaticName  string
+	appleStaticCores int
 )
 
 // ProbeAppleGPU reports the Apple Silicon GPU: one unified-memory device with
@@ -50,11 +57,22 @@ func ProbeAppleGPU(ctx context.Context, cfg ProbeConfig) ([]types.GPUState, erro
 		ParseIORegAccelerator(out, &info)
 	}
 	if info.Cores == 0 {
-		// system_profiler is slow (~1 s); only ask when ioreg lacked the details.
-		if out, err := run("system_profiler", "SPDisplaysDataType", "-json"); err == nil {
-			if ds, err := ParseSPDisplaysJSON([]byte(out)); err == nil {
-				AppleInfoFromSPDisplays(ds, &info)
+		// system_profiler is slow (~1 s); probe static GPU name/cores at most once per process.
+		appleStaticOnce.Do(func() {
+			var sp AppleGPUInfo
+			if out, err := run("system_profiler", "SPDisplaysDataType", "-json"); err == nil {
+				if ds, err := ParseSPDisplaysJSON([]byte(out)); err == nil {
+					AppleInfoFromSPDisplays(ds, &sp)
+					appleStaticName = sp.Name
+					appleStaticCores = sp.Cores
+				}
 			}
+		})
+		if appleStaticName != "" {
+			info.Name = appleStaticName
+		}
+		if appleStaticCores > 0 {
+			info.Cores = appleStaticCores
 		}
 	}
 	return []types.GPUState{AppleGPUState(info)}, nil

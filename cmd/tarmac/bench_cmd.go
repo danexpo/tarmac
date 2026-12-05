@@ -159,7 +159,7 @@ func runBench(args []string) error {
 func runBenchTo(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	u := fs.String("url", "", "coordinator URL (default $TARMAC_URL or http://127.0.0.1:8090)")
+	u := fs.String("url", "", "coordinator URL (default $TARMAC_URL or http://127.0.0.1:8092)")
 	kf := fs.String("key-file", "", "API key file (default $TARMAC_KEY_FILE)")
 	var o benchOptions
 	fs.StringVar(&o.Model, "model", "", "logical model ID to benchmark (required)")
@@ -606,6 +606,20 @@ func (c *benchHTTP) stream(o benchOptions, t benchTarget, prompt string, maxToke
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		s.Error = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, benchTrim(strings.TrimSpace(string(data)), 200))
 		return s
+	}
+	if t.pin() != "" {
+		if fb := resp.Header.Get("X-Tarmac-Fallback-From"); fb != "" {
+			s.Error = fmt.Sprintf("pinned target %s fell back from %s to %s/%s; refusing to mix benchmark speeds", t.pin(), fb, s.Node, s.Recipe)
+			return s
+		}
+		if t.Node != "" && s.Node != "" && s.Node != t.Node {
+			s.Error = fmt.Sprintf("pinned node %q routed to %q", t.Node, s.Node)
+			return s
+		}
+		if t.Recipe != "" && s.Recipe != "" && s.Recipe != t.Recipe {
+			s.Error = fmt.Sprintf("pinned recipe %q routed to %q", t.Recipe, s.Recipe)
+			return s
+		}
 	}
 
 	var usagePrompt, usageCompletion, usageCached int

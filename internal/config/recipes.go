@@ -185,8 +185,8 @@ func ValidateRecipe(r types.RecipeSpec) error {
 	default:
 		return wrap("lifecycle.driver %q is invalid (want %s, %s, %s, or %s)", l.Driver, DriverSystemdScope, DriverSystemdUnit, DriverProcess, DriverExternal)
 	}
-	if l.StartupRetries < 0 || l.HealthTimeoutS < 0 || (l.TTLS != nil && *l.TTLS < 0) {
-		return wrap("lifecycle startup_retries, health_timeout_s and ttl_s must be >= 0")
+	if l.StartupRetries < 0 || l.HealthTimeoutS < 0 || l.StopTimeoutS < 0 || (l.TTLS != nil && *l.TTLS < 0) {
+		return wrap("lifecycle startup_retries, health_timeout_s, stop_timeout_s and ttl_s must be >= 0")
 	}
 
 	switch r.Telemetry.Adapter {

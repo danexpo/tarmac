@@ -179,11 +179,17 @@ if (-not $DataAddr) {
 
 New-Item -ItemType Directory -Force -Path $LogDir, (Split-Path $State) | Out-Null
 
-# Keys readable only by the account that runs the agent, SYSTEM and Administrators.
+# Tighten ACLs on the entire install and config directories (binaries, wrapper script,
+# recipes, and secrets) so non-admin local users cannot tamper with executables or recipes
+# run by the Scheduled Task (prevents local privilege escalation when running as SYSTEM).
 $account = if ($RunAs -eq 'System') { 'SYSTEM' } else { "$env:USERDOMAIN\$env:USERNAME" }
 # Well-known SIDs (SYSTEM, Administrators) so this works on non-English Windows too.
-& icacls.exe (Join-Path $ConfigDir 'secrets') /inheritance:r /grant:r "${account}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T /Q | Out-Null
-if ($LASTEXITCODE -ne 0) { Write-Warning 'icacls could not tighten permissions on the secrets folder.' }
+foreach ($dir in @($InstallDir, $ConfigDir) | Select-Object -Unique) {
+    if (Test-Path $dir) {
+        & icacls.exe $dir /inheritance:r /grant:r "${account}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Warning "icacls could not tighten permissions on $dir." }
+    }
+}
 
 # Restart loop with size-capped log (rotates at 10 MB). Plain cmd: no console window
 # under S4U/SYSTEM, and stdout/stderr land in one file.

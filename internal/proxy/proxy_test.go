@@ -599,3 +599,26 @@ func TestFallbackExhaustedReturnsPrimaryError(t *testing.T) {
 		t.Fatalf("expected tried fallbacks in message, got %s", rec.Body.String())
 	}
 }
+
+func TestFallbackRewritesModelFieldInForwardedBody(t *testing.T) {
+	var seenModel string
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var obj map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&obj)
+		seenModel, _ = obj["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`))
+	}))
+	defer backup.Close()
+
+	h := setupFallbackTest(t, "http://127.0.0.1:1", backup.URL, types.NodeOffline, []config.APIKeySpec{
+		dataKey("all", "sk-all", []string{"*"}, nil),
+	})
+	rec := doLLM(h, types.ProtocolOpenAIChat, "Authorization", "Bearer sk-all", chatBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on fallback, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if seenModel != "backup" {
+		t.Fatalf("expected forwarded body model rewritten to %q, got %q", "backup", seenModel)
+	}
+}

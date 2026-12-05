@@ -30,7 +30,7 @@ func newCLIClient(rawURL, keyFile string) (*cliClient, error) {
 		rawURL = os.Getenv("TARMAC_URL")
 	}
 	if rawURL == "" {
-		rawURL = "http://127.0.0.1:8090"
+		rawURL = "http://127.0.0.1:8092"
 	}
 	rawURL = strings.TrimRight(rawURL, "/")
 
@@ -95,7 +95,7 @@ func (c *cliClient) doJSON(method, path string, reqBody any, dst any) error {
 
 func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	u := fs.String("url", "", "coordinator URL (default $TARMAC_URL or http://127.0.0.1:8090)")
+	u := fs.String("url", "", "coordinator URL (default $TARMAC_URL or http://127.0.0.1:8092)")
 	kf := fs.String("key-file", "", "API key file (default $TARMAC_KEY_FILE)")
 	asJSON := fs.Bool("json", false, "output raw JSON")
 	if err := fs.Parse(args); err != nil {

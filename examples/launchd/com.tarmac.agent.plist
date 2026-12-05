@@ -56,7 +56,8 @@
 		<string>--listen</string>
 		<string>0.0.0.0:8190</string>
 		<string>--data-addr</string>
-		<string>http://mac-studio.local:8190</string>
+		<!-- Use this Mac's LAN IP rather than .local (CGO_ENABLED=0 Linux coordinators do not resolve mDNS .local names) -->
+		<string>http://10.0.0.20:8190</string>
 		<string>--state</string>
 		<string>/Users/YOUR_USER/tarmac-config/state/agent-mac-studio.json</string>
 	</array>

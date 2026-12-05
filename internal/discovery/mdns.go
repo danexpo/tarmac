@@ -289,6 +289,9 @@ type AdvertiserConfig struct {
 	// Secret is the cluster key. When set, Fingerprint is filled in and packets
 	// are HMAC-signed. The secret itself is never transmitted.
 	Secret string
+	// SecretFunc, when set, supplies the cluster key dynamically per packet (for
+	// hot-reloaded secrets), taking precedence over Secret.
+	SecretFunc func() string
 	// AnnounceTo adds extra unicast destinations for periodic announcements.
 	AnnounceTo []string
 	// Logger receives non-fatal errors (nil = silent).
@@ -425,20 +428,30 @@ func (a *Advertiser) Close() error {
 	return a.send.Close()
 }
 
+func (a *Advertiser) secret() string {
+	if a.cfg.SecretFunc != nil {
+		if s := strings.TrimSpace(a.cfg.SecretFunc()); s != "" {
+			return s
+		}
+	}
+	return strings.TrimSpace(a.cfg.Secret)
+}
+
 func (a *Advertiser) packetFor(nonce string) ([]byte, error) {
 	ann := a.cfg.Info()
 	if ann.Service == "" {
 		ann.Service = ServiceCoordinator
 	}
-	if a.cfg.Secret != "" {
-		ann.Fingerprint = Fingerprint(a.cfg.Secret)
+	sec := a.secret()
+	if sec != "" {
+		ann.Fingerprint = Fingerprint(sec)
 	}
 	if !validAnnouncement(ann) {
 		return nil, fmt.Errorf("discovery: invalid announcement (url %q)", ann.URL)
 	}
 	p := packet{Type: typeAnnounce, Nonce: nonce, Ann: &ann}
-	if a.cfg.Secret != "" {
-		p.Sig = sign(a.cfg.Secret, ann, nonce)
+	if sec != "" {
+		p.Sig = sign(sec, ann, nonce)
 	}
 	return encodePacket(p)
 }
@@ -499,13 +512,21 @@ func (a *Advertiser) announce(ctx context.Context) {
 	}
 	t := time.NewTicker(a.cfg.Interval)
 	defer t.Stop()
+	lastErrLog := make(map[string]time.Time)
 	for {
 		if out, err := a.packetFor(""); err != nil {
-			a.logf("%v", err)
+			if time.Since(lastErrLog["packet"]) >= time.Minute {
+				a.logf("%v", err)
+				lastErrLog["packet"] = time.Now()
+			}
 		} else {
 			for _, dst := range a.targets {
 				if _, err := a.send.WriteToUDP(out, dst); err != nil && ctx.Err() == nil {
-					a.logf("announce to %s: %v", dst, err) // e.g. no multicast route; keep going
+					key := dst.String()
+					if time.Since(lastErrLog[key]) >= time.Minute {
+						a.logf("announce to %s: %v", dst, err) // e.g. no multicast route; rate-limited
+						lastErrLog[key] = time.Now()
+					}
 				}
 			}
 		}
