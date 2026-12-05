@@ -92,4 +92,4 @@ tarmac version                                     # Print build info
 - **Data plane:** `POST /v1/chat/completions`, `POST /v1/responses` (stateless), `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
 - **Services:** `/upstream/<service>/*` (HTTP + WebSocket passthrough with on-demand startup)
 - **Control plane (admin key):** `/v1/tarmac/status`, `/v1/tarmac/budget`, `/v1/tarmac/explain/<req-id>`, `/v1/tarmac/pins`, `/v1/tarmac/nodes/<id>/drain`, `/v1/tarmac/leases`, `/v1/tarmac/reload`
-- **Compatibility & stats:** `/running`, `/api/models/pause|resume|unload`, `/upstream/<model>/health`, `/api/stats` (stats listener)
+- **Compatibility & stats:** `/running`, `/api/models/pause|resume|unload`, `/upstream/<model>/health`, `/api/stats`, `/api/dashboard`, and embedded live web dashboard at `/` (`/ui`) on `stats_listen`

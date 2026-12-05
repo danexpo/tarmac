@@ -20,14 +20,15 @@ type StatusSnapshot struct {
 
 // NodeStatusSummary summarizes one node's live state for operators and API clients.
 type NodeStatusSummary struct {
-	ID        string                  `json:"id"`
-	Health    types.NodeHealth        `json:"health"`
-	DataAddr  string                  `json:"data_addr,omitempty"`
-	Host      types.HostState         `json:"host"`
-	GPUs      []types.GPUState        `json:"gpus,omitempty"`
-	Instances []InstanceStatusSummary `json:"instances,omitempty"`
-	Leases    []types.LeaseState      `json:"leases,omitempty"`
-	Recipes   []string                `json:"available_recipes,omitempty"`
+	ID            string                  `json:"id"`
+	Health        types.NodeHealth        `json:"health"`
+	DataAddr      string                  `json:"data_addr,omitempty"`
+	Host          types.HostState         `json:"host"`
+	GPUs          []types.GPUState        `json:"gpus,omitempty"`
+	Instances     []InstanceStatusSummary `json:"instances,omitempty"`
+	Leases        []types.LeaseState      `json:"leases,omitempty"`
+	PendingStarts []string                `json:"pending_starts,omitempty"`
+	Recipes       []string                `json:"available_recipes,omitempty"`
 }
 
 // InstanceStatusSummary summarizes one running engine instance.
@@ -449,6 +450,10 @@ func (e *Engine) StatusSnapshot() StatusSnapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.tickNowLocked()
+	return e.statusSnapshotLocked()
+}
+
+func (e *Engine) statusSnapshotLocked() StatusSnapshot {
 
 	pins := make(map[string]PinOverride, len(e.state.Pins))
 	for k, v := range e.state.Pins {
@@ -507,15 +512,22 @@ func (e *Engine) StatusSnapshot() StatusSnapshot {
 		}
 		sort.Slice(leases, func(i, j int) bool { return leases[i].ID < leases[j].ID })
 
+		var pendingStarts []string
+		for _, r := range n.PendingReservations {
+			pendingStarts = append(pendingStarts, r.Recipe)
+		}
+		sort.Strings(pendingStarts)
+
 		nodes = append(nodes, NodeStatusSummary{
-			ID:        n.ID,
-			Health:    n.Health,
-			DataAddr:  n.DataAddr,
-			Host:      n.Host,
-			GPUs:      append([]types.GPUState(nil), n.GPUs...),
-			Instances: insts,
-			Leases:    leases,
-			Recipes:   recNames,
+			ID:            n.ID,
+			Health:        n.Health,
+			DataAddr:      n.DataAddr,
+			Host:          n.Host,
+			GPUs:          append([]types.GPUState(nil), n.GPUs...),
+			Instances:     insts,
+			Leases:        leases,
+			PendingStarts: pendingStarts,
+			Recipes:       recNames,
 		})
 	}
 

@@ -41,13 +41,16 @@ type BudgetReport struct {
 }
 
 type activeReq struct {
-	req        types.Request
-	nodeID     string
-	instanceID string
-	ctxTokens  int
-	estOut     int
-	estRemS    float64
-	startedAt  time.Time
+	req          types.Request
+	nodeID       string
+	instanceID   string
+	recipe       string
+	cachedTokens int
+	reason       string
+	ctxTokens    int
+	estOut       int
+	estRemS      float64
+	startedAt    time.Time
 }
 
 type queuedReq struct {
@@ -62,6 +65,7 @@ type Engine struct {
 	state        *FleetState
 	policy       Policy
 	realClock    bool
+	startedAt    time.Time
 	epoch        int64
 	active       map[string]*activeReq // keyed by req.ID
 	queue        []queuedReq
@@ -73,6 +77,8 @@ type Engine struct {
 	explainRing  []types.ExplainRecord
 	explainIndex map[string]types.ExplainRecord
 	explainCap   int
+	recentRing   []CompletedRequestSummary
+	sessions     map[string]*sessionActivity
 	nextResSeq   int
 }
 
@@ -83,10 +89,15 @@ func NewEngine(state *FleetState, pol Policy) *Engine {
 		state = NewFleetState(time.Now())
 		realClock = true
 	}
+	started := state.Now
+	if started.IsZero() {
+		started = time.Now()
+	}
 	return &Engine{
 		state:        state,
 		policy:       pol,
 		realClock:    realClock,
+		startedAt:    started,
 		epoch:        time.Now().UnixNano(),
 		active:       make(map[string]*activeReq),
 		waiters:      make(map[string]chan types.Plan),
@@ -96,6 +107,7 @@ func NewEngine(state *FleetState, pol Policy) *Engine {
 		agentManaged: make(map[string]bool),
 		explainIndex: make(map[string]types.ExplainRecord),
 		explainCap:   500,
+		sessions:     make(map[string]*sessionActivity),
 	}
 }
 
@@ -198,8 +210,10 @@ func (e *Engine) reserveWarmSlotLocked(req types.Request, plan types.Plan) {
 	}
 
 	estRemS := 2.0
+	cachedTok := 0
 	for _, ce := range plan.Explain.Candidates {
 		if ce.InstanceID == inst.ID {
+			cachedTok = ce.CachedTokens
 			estRemS = ce.PrefillS + ce.DecodeS
 			if estRemS < 1.0 {
 				estRemS = 1.0
@@ -217,14 +231,18 @@ func (e *Engine) reserveWarmSlotLocked(req types.Request, plan types.Plan) {
 	inst.SpeculativeUnused = false
 
 	e.active[req.ID] = &activeReq{
-		req:        req,
-		nodeID:     node.ID,
-		instanceID: inst.ID,
-		ctxTokens:  ctxTokens,
-		estOut:     estOut,
-		estRemS:    estRemS,
-		startedAt:  e.state.Now,
+		req:          req,
+		nodeID:       node.ID,
+		instanceID:   inst.ID,
+		recipe:       inst.Recipe,
+		cachedTokens: cachedTok,
+		reason:       plan.Explain.Reason,
+		ctxTokens:    ctxTokens,
+		estOut:       estOut,
+		estRemS:      estRemS,
+		startedAt:    e.state.Now,
 	}
+	e.recordSessionStartLocked(req, node.ID, inst.Recipe)
 
 	if req.SessionKey != "" {
 		e.state.Sticky[req.SessionKey] = StickyBinding{
@@ -312,7 +330,9 @@ func (e *Engine) Complete(reqID string, obs CompletionObs) []types.Plan {
 	if !ok {
 		return nil
 	}
+	e.tickNowLocked()
 	delete(e.active, reqID)
+	e.recordCompletionLocked(ar, obs)
 
 	node := e.state.Nodes[ar.nodeID]
 	if node != nil {

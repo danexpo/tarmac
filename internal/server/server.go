@@ -57,6 +57,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Tarmac Control & Observability Plane
 	mux.HandleFunc("/v1/tarmac/status", s.handleStatus)
+	mux.HandleFunc("/v1/tarmac/dashboard", s.handleAdminDashboardAPI)
 	mux.HandleFunc("/v1/tarmac/budget", s.handleBudget)
 	mux.HandleFunc("/v1/tarmac/explain/", s.handleExplain)
 	mux.HandleFunc("/v1/tarmac/pins", s.handlePins)
@@ -76,7 +77,8 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// StatsHandler serves only aggregate read-only stats (/api/stats and /health) for stats_listen (e.g. :8099).
+// StatsHandler serves read-only stats (/api/stats, /api/dashboard, /health) and the embedded web UI (/, /ui)
+// on stats_listen (e.g. :8099).
 func (s *Server) StatsHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -84,6 +86,10 @@ func (s *Server) StatsHandler() http.Handler {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("/api/stats", s.handleStats)
+	mux.HandleFunc("/api/dashboard", s.handleDashboardAPI)
+	mux.HandleFunc("/ui", s.handleDashboardUI)
+	mux.HandleFunc("/ui/", s.handleDashboardUI)
+	mux.HandleFunc("/", s.handleDashboardUI)
 	return mux
 }
 

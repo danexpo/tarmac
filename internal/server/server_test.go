@@ -139,3 +139,73 @@ func TestControlPlaneAuthCompatAndBudget(t *testing.T) {
 		t.Fatalf("expected 200 undraining node, got %d", rec6.Code)
 	}
 }
+
+func TestDashboardEndpointsAndSessionTracking(t *testing.T) {
+	srv, eng := newTestServer(t, "http://127.0.0.1:1")
+	statsH := srv.StatsHandler()
+	mainH := srv.Handler()
+
+	// Submit one completed request and one still in-flight request across two distinct sessions.
+	now := time.Now()
+	p1 := eng.Submit(types.Request{
+		ID: "req_done", Arrival: now, RequestedModel: "qwen4", APIKeyName: "claude-code",
+		Priority: types.PriorityAgent, SessionKey: "delegate_alpha_9999", EstPromptTokens: 12000,
+	})
+	if p1.Action != types.ActionRoute {
+		t.Fatalf("expected route for req_done, got %s", p1.Action)
+	}
+	eng.Complete("req_done", scheduler.CompletionObs{
+		ActualPromptTokens: 12000, ReusedTokens: 9000, ActualOutputTokens: 450, PrefillMS: 600, DecodeMS: 1800,
+	})
+
+	p2 := eng.Submit(types.Request{
+		ID: "req_live", Arrival: now.Add(2 * time.Second), RequestedModel: "qwen4", APIKeyName: "claude-code",
+		Priority: types.PriorityAgent, SessionKey: "delegate_beta_1234", EstPromptTokens: 24000,
+	})
+	if p2.Action != types.ActionRoute {
+		t.Fatalf("expected route for req_live, got %s", p2.Action)
+	}
+
+	// 1) Embedded HTML served at / on stats listener.
+	uiRec := httptest.NewRecorder()
+	statsH.ServeHTTP(uiRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if uiRec.Code != http.StatusOK || !strings.Contains(uiRec.Body.String(), "Tarmac Fleet Observatory") {
+		t.Fatalf("expected dashboard HTML at /, got %d", uiRec.Code)
+	}
+
+	// 2) JSON snapshot served at /api/dashboard on stats listener.
+	apiRec := httptest.NewRecorder()
+	statsH.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/dashboard", nil))
+	if apiRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/dashboard, got %d: %s", apiRec.Code, apiRec.Body.String())
+	}
+	var snap scheduler.DashboardSnapshot
+	if err := json.Unmarshal(apiRec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode dashboard snapshot: %v", err)
+	}
+	if snap.Summary.ActiveRequests != 1 || len(snap.Active) != 1 {
+		t.Fatalf("expected 1 active request, got %+v", snap.Summary)
+	}
+	if len(snap.Recent) != 1 || snap.Recent[0].RequestID != "req_done" {
+		t.Fatalf("expected 1 recent completion (req_done), got %+v", snap.Recent)
+	}
+	if len(snap.Sessions) != 2 || snap.Sessions[0].Status != "generating" || snap.Sessions[1].Status != "between_turns" {
+		t.Fatalf("expected 2 sessions (generating + between_turns), got %+v", snap.Sessions)
+	}
+
+	// 3) Admin-gated /v1/tarmac/dashboard rejects non-admin key and accepts admin key.
+	forbRec := httptest.NewRecorder()
+	forbReq := httptest.NewRequest(http.MethodGet, "/v1/tarmac/dashboard", nil)
+	forbReq.Header.Set("Authorization", "Bearer sk-swarm")
+	mainH.ServeHTTP(forbRec, forbReq)
+	if forbRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin on /v1/tarmac/dashboard, got %d", forbRec.Code)
+	}
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodGet, "/v1/tarmac/dashboard", nil)
+	okReq.Header.Set("Authorization", "Bearer sk-admin")
+	mainH.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin on /v1/tarmac/dashboard, got %d", okRec.Code)
+	}
+}
