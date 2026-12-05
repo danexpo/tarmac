@@ -23,8 +23,16 @@ func main() {
 		return
 	case "validate":
 		err = runValidate(os.Args[2:])
+	case "up":
+		err = runUp(os.Args[2:])
 	case "coordinator":
 		err = runCoordinator(os.Args[2:])
+	case "agent":
+		err = runAgent(os.Args[2:])
+	case "lease":
+		err = runLease(os.Args[2:])
+	case "leases":
+		err = runLeases(os.Args[2:])
 	case "status":
 		err = runStatus(os.Args[2:])
 	case "explain":
@@ -96,19 +104,20 @@ func printUsage() {
 	fmt.Println(`tarmac — hardware-aware local LLM fleet router & scheduler
 
 Usage:
+  tarmac up          --config <coordinator.yaml> --recipes <dir> [--node <id>]
   tarmac coordinator --config <coordinator.yaml> [--recipes <dir>]
+  tarmac agent       --node <id> --coordinator <url> --cluster-key <file> --recipes <dir>
   tarmac validate    --config <coordinator.yaml> [--recipes <dir>]
   tarmac status      [--url URL] [--key-file PATH] [--json]
   tarmac explain     <req-id> [--url URL] [--key-file PATH] [--json]
   tarmac budget      --model <id> [--priority batch|agent|interactive]
+  tarmac lease       --node <id> [--all-gpus | --gpu-count N | --gpu PCI] [--for label] [--restore] [--scope] -- <cmd...>
+  tarmac leases      [--url URL] [--key-file PATH]
   tarmac pin         <model> <recipe|@node|recipe@node>
   tarmac unpin       <model>
   tarmac drain       <node-id>
   tarmac undrain     <node-id>
   tarmac reload
   tarmac env claude  --config <coordinator.yaml> --model <id>
-  tarmac version
-
-Planned (Milestone 2):
-  tarmac up | agent | lease`)
+  tarmac version`)
 }

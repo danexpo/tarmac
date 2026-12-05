@@ -54,15 +54,20 @@ type queuedReq struct {
 }
 
 // Engine serializes scheduling, reservations, in-flight admission counts,
-// global priority queuing, lease tracking, and explain ring buffering.
+// global priority queuing, desired-state reconciliation, lease tracking, and explain ring buffering.
 type Engine struct {
 	mu           sync.Mutex
 	state        *FleetState
 	policy       Policy
 	realClock    bool
+	epoch        int64
 	active       map[string]*activeReq // keyed by req.ID
 	queue        []queuedReq
 	waiters      map[string]chan types.Plan
+	desired      map[string]*nodeDesired // keyed by nodeID
+	desiredWatch map[string]chan struct{}
+	leaseRestore map[string][]types.DesiredInstance // keyed by leaseID when RestorePrevious is set
+	agentManaged map[string]bool                    // nodes updated by an agent heartbeat
 	explainRing  []types.ExplainRecord
 	explainIndex map[string]types.ExplainRecord
 	explainCap   int
@@ -80,8 +85,13 @@ func NewEngine(state *FleetState, pol Policy) *Engine {
 		state:        state,
 		policy:       pol,
 		realClock:    realClock,
+		epoch:        time.Now().UnixNano(),
 		active:       make(map[string]*activeReq),
 		waiters:      make(map[string]chan types.Plan),
+		desired:      make(map[string]*nodeDesired),
+		desiredWatch: make(map[string]chan struct{}),
+		leaseRestore: make(map[string][]types.DesiredInstance),
+		agentManaged: make(map[string]bool),
 		explainIndex: make(map[string]types.ExplainRecord),
 		explainCap:   500,
 	}
@@ -238,10 +248,12 @@ func (e *Engine) reserveStartLocked(plan types.Plan) {
 			return
 		}
 	}
-	// Mark idle eviction victims draining immediately so no other request routes to them.
+	// Mark idle eviction victims draining immediately so no other request routes to them,
+	// and remove them from desired state so the agent stops them cleanly.
 	for _, vid := range plan.EvictInstances {
 		if victim, ok := node.Instances[vid]; ok && victim.InFlight == 0 {
 			victim.Status = types.InstanceDraining
+			e.removeDesiredInstanceLocked(node.ID, vid)
 		}
 	}
 
@@ -257,6 +269,7 @@ func (e *Engine) reserveStartLocked(plan types.Plan) {
 		Speculative:    false,
 		CreatedAt:      e.state.Now,
 	}
+	e.addDesiredInstanceLocked(node.ID, plan.TargetRecipe, plan.AssignedGPUs, plan.AssignedRAMGB, false)
 }
 
 func (e *Engine) reserveWarmupLocked(wp *types.WarmupPlan) {
@@ -284,6 +297,7 @@ func (e *Engine) reserveWarmupLocked(wp *types.WarmupPlan) {
 		CreatedAt:   e.state.Now,
 	}
 	e.state.WarmupLastAt[warmupKey(wp.NodeID, wp.Recipe)] = e.state.Now
+	e.addDesiredInstanceLocked(node.ID, wp.Recipe, wp.AssignedGPUs, wp.RAMGB, true)
 }
 
 // Complete releases the active request's slot, updates observed EWMAs & session LRU,
@@ -310,6 +324,10 @@ func (e *Engine) Complete(reqID string, obs CompletionObs) []types.Plan {
 			if !obs.Failed {
 				inst.ConsecutiveFailures = 0
 				e.updateMetricsLocked(node, inst, ar.req, obs, concurrencyAtRun)
+			}
+			// Invariant 1 drain completion: once a draining instance hits 0 in-flight, remove from desired state.
+			if inst.Status == types.InstanceDraining && inst.InFlight == 0 {
+				e.removeDesiredInstanceLocked(node.ID, inst.ID)
 			}
 		}
 	}

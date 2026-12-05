@@ -268,6 +268,10 @@ func (h *Handler) forwardRequest(
 				upReq.Header.Set("Authorization", "Bearer "+tok)
 			}
 		}
+	} else if strings.Contains(upstreamBase, "/proxy/") {
+		if cfg := h.Store.Get(); cfg != nil && len(cfg.ClusterSecret) > 0 {
+			upReq.Header.Set("X-Tarmac-Cluster-Secret", string(cfg.ClusterSecret))
+		}
 	}
 	upReq.ContentLength = int64(len(body))
 

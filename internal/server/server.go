@@ -62,7 +62,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/tarmac/pins", s.handlePins)
 	mux.HandleFunc("/v1/tarmac/pins/", s.handlePinByModel)
 	mux.HandleFunc("/v1/tarmac/nodes/", s.handleNodes)
+	mux.HandleFunc("/v1/tarmac/leases", s.handleLeases)
+	mux.HandleFunc("/v1/tarmac/leases/", s.handleLeaseByID)
 	mux.HandleFunc("/v1/tarmac/reload", s.handleReload)
+
+	// Coordinator <-> Node Agent Desired-State Protocol (authenticated by cluster secret)
+	mux.HandleFunc("/v1/tarmac/agent/heartbeat", s.handleAgentHeartbeat)
+	mux.HandleFunc("/v1/tarmac/agent/watch", s.handleAgentWatch)
 
 	// Aggregate stats endpoint (also served separately on StatsHandler for stats_listen)
 	mux.HandleFunc("/api/stats", s.handleStats)

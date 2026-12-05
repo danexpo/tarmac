@@ -267,6 +267,8 @@ type InstanceState struct {
 	Model                    string              `json:"model,omitempty"`
 	Service                  string              `json:"service,omitempty"`
 	Status                   InstanceStatus      `json:"status"`
+	Port                     int                 `json:"port,omitempty"`
+	UpstreamURL              string              `json:"upstream_url,omitempty"`
 	AllocatedGPUs            []string            `json:"allocated_gpus"`
 	AllocatedRAMGB           float64             `json:"allocated_ram_gb"`
 	Uptime                   time.Duration       `json:"uptime"`

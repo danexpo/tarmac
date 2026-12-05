@@ -381,6 +381,7 @@ func (e *Engine) RecordFailure(nodeID, instID string, quarantineFor time.Duratio
 }
 
 // UpstreamTarget returns the configured upstream URL and optional bearer key file for (nodeID, recipeName).
+// If an agent-managed running instance advertises an UpstreamURL (e.g. agent local proxy), it takes precedence.
 func (e *Engine) UpstreamTarget(nodeID, recipeName string) (upstreamURL, keyFile string, ok bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -388,6 +389,11 @@ func (e *Engine) UpstreamTarget(nodeID, recipeName string) (upstreamURL, keyFile
 	node := e.state.Nodes[nodeID]
 	if node == nil {
 		return "", "", false
+	}
+	for _, inst := range node.Instances {
+		if inst.Recipe == recipeName && inst.Status == types.InstanceReady && inst.UpstreamURL != "" {
+			return inst.UpstreamURL, "", true
+		}
 	}
 	recipe, exists := node.AvailableRecipes[recipeName]
 	if !exists || recipe.Protocol.Upstream == "" {

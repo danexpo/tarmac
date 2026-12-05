@@ -163,6 +163,26 @@ func newCoordinatorApp(cfgPath, recipesDir string, pollInterval time.Duration, l
 
 func (a *coordinatorApp) Start(ctx context.Context) {
 	a.poller.Start(ctx)
+	go a.runHousekeeping(ctx)
+}
+
+func (a *coordinatorApp) runHousekeeping(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cfg := a.store.Get()
+			if cfg != nil && cfg.Scheduler.GlobalIdleTTLS > 0 {
+				if reaped := a.engine.ReapIdle(float64(cfg.Scheduler.GlobalIdleTTLS)); len(reaped) > 0 {
+					a.logger.Printf("reaped idle instances: %v", reaped)
+				}
+			}
+			a.engine.SweepStaleAgents(telemetry.DefaultSuspectAfter, telemetry.DefaultOfflineAfter)
+		}
+	}
 }
 
 func (a *coordinatorApp) Close() {
