@@ -60,6 +60,7 @@ func (s *Server) Handler() http.Handler {
 	// Tarmac Control & Observability Plane
 	mux.HandleFunc("/v1/tarmac/status", s.handleStatus)
 	mux.HandleFunc("/v1/tarmac/dashboard", s.handleAdminDashboardAPI)
+	mux.HandleFunc("/v1/tarmac/metrics", s.handleAdminMetrics)
 	mux.HandleFunc("/v1/tarmac/budget", s.handleBudget)
 	mux.HandleFunc("/v1/tarmac/explain/", s.handleExplain)
 	mux.HandleFunc("/v1/tarmac/pins", s.handlePins)
@@ -81,6 +82,11 @@ func (s *Server) Handler() http.Handler {
 
 // StatsHandler serves read-only stats (/api/stats, /api/dashboard, /health) and the embedded web UI (/, /ui)
 // on stats_listen (e.g. :8099).
+//
+// It also mounts same-origin admin controls under /api/admin/ for the dashboard. Every admin route requires
+// an admin-scope API key in the Authorization header (401 missing/invalid, 403 data scope), so the
+// unauthenticated LAN view stays read-only. The routes delegate to the same control-plane handlers as
+// /v1/tarmac/* on the main listener.
 func (s *Server) StatsHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -89,10 +95,215 @@ func (s *Server) StatsHandler() http.Handler {
 	})
 	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/dashboard", s.handleDashboardAPI)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/ui", s.handleDashboardUI)
 	mux.HandleFunc("/ui/", s.handleDashboardUI)
 	mux.HandleFunc("/", s.handleDashboardUI)
+
+	// Admin-authenticated dashboard controls (same origin, Bearer admin key only).
+	mux.HandleFunc("/api/admin/auth", s.handleAdminAuth)
+	mux.HandleFunc("/api/admin/nodes/", withPathPrefix("/api/admin/nodes/", "/v1/tarmac/nodes/", s.handleNodes))
+	mux.HandleFunc("/api/admin/leases", s.handleLeases)
+	mux.HandleFunc("/api/admin/leases/", withPathPrefix("/api/admin/leases/", "/v1/tarmac/leases/", s.handleLeaseByID))
+	mux.HandleFunc("/api/admin/unload", s.handleAdminUnload)
+	mux.HandleFunc("/api/admin/reload", s.handleReload)
+	mux.HandleFunc("/api/admin/", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.requireAuth(w, r, true); !ok {
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown admin route"})
+	})
 	return mux
+}
+
+// withPathPrefix rewrites a request path from one prefix to another before delegating, so the dashboard's
+// /api/admin/* routes reuse the /v1/tarmac/* control-plane handlers (and their auth checks) unchanged.
+func withPathPrefix(from, to string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = to + strings.TrimPrefix(r.URL.Path, from)
+		r2.URL.RawPath = ""
+		h(w, r2)
+	}
+}
+
+// handleAdminAuth lets the dashboard verify an admin key before revealing controls.
+func (s *Server) handleAdminAuth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method must be GET"})
+		return
+	}
+	key, ok := s.requireAuth(w, r, true)
+	if !ok {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": key.Name})
+}
+
+type adminUnloadRequest struct {
+	NodeID     string `json:"node_id"`
+	InstanceID string `json:"instance_id"`
+	Recipe     string `json:"recipe"`
+	Model      string `json:"model"`
+}
+
+type adminUnloadSkip struct {
+	Node     string `json:"node"`
+	Instance string `json:"instance"`
+	Recipe   string `json:"recipe"`
+	Reason   string `json:"reason"`
+}
+
+// instanceUnloader is satisfied by a scheduler that exposes a first-class unload primitive; when present it is
+// preferred over the lease-based eviction below.
+type instanceUnloader interface {
+	UnloadInstance(nodeID, instID string) error
+}
+
+// handleAdminUnload unloads managed instances selected by instance_id, node_id + recipe, or model.
+//
+// The scheduler has no public unload call today, so each idle target is evicted through the lease path: a
+// transient lease over exactly the instance's GPUs removes it from desired state (the node agent stops it),
+// and the lease is released at once without restore. Busy instances, instances without GPU bindings, and
+// instances that share a GPU with something not being unloaded are skipped and reported, never evicted.
+func (s *Server) handleAdminUnload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method must be POST"})
+		return
+	}
+	if _, ok := s.requireAuth(w, r, true); !ok {
+		return
+	}
+	var body adminUnloadRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	body.NodeID = strings.TrimSpace(body.NodeID)
+	body.InstanceID = strings.TrimSpace(body.InstanceID)
+	body.Recipe = strings.TrimSpace(body.Recipe)
+	body.Model = strings.TrimSpace(body.Model)
+	if body.InstanceID == "" && body.Recipe == "" && body.Model == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "one of instance_id, recipe, or model is required"})
+		return
+	}
+
+	snap := s.Engine.StatusSnapshot()
+	type target struct {
+		node string
+		inst scheduler.InstanceStatusSummary
+	}
+	var targets []target
+	selected := make(map[string]bool)
+	for _, n := range snap.Nodes {
+		if body.NodeID != "" && n.ID != body.NodeID {
+			continue
+		}
+		for _, inst := range n.Instances {
+			if inst.Status == types.InstanceFailed {
+				continue
+			}
+			if body.InstanceID != "" && inst.ID != body.InstanceID {
+				continue
+			}
+			if body.Recipe != "" && inst.Recipe != body.Recipe {
+				continue
+			}
+			if body.Model != "" && inst.Model != body.Model {
+				continue
+			}
+			targets = append(targets, target{node: n.ID, inst: inst})
+			if inst.InFlight == 0 {
+				// Only idle targets may share a card with each other; a busy co-tenant blocks eviction.
+				selected[n.ID+"/"+inst.ID] = true
+			}
+		}
+	}
+	if len(targets) == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no matching instance is loaded"})
+		return
+	}
+
+	nodeInstances := make(map[string][]scheduler.InstanceStatusSummary, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		nodeInstances[n.ID] = n.Instances
+	}
+
+	unloaded := make([]string, 0, len(targets))
+	skipped := make([]adminUnloadSkip, 0)
+	skip := func(t target, reason string) {
+		skipped = append(skipped, adminUnloadSkip{Node: t.node, Instance: t.inst.ID, Recipe: t.inst.Recipe, Reason: reason})
+	}
+
+	for _, t := range targets {
+		if t.inst.InFlight > 0 {
+			skip(t, fmt.Sprintf("busy (%d in flight)", t.inst.InFlight))
+			continue
+		}
+		if u, ok := any(s.Engine).(instanceUnloader); ok {
+			if err := u.UnloadInstance(t.node, t.inst.ID); err != nil {
+				skip(t, err.Error())
+				continue
+			}
+			unloaded = append(unloaded, t.node+"/"+t.inst.ID)
+			continue
+		}
+		if len(t.inst.AllocatedGPUs) == 0 {
+			skip(t, "no GPU binding (external backend; stop it on the node)")
+			continue
+		}
+		if other := sharedGPUTenant(t.inst, nodeInstances[t.node], func(id string) bool { return selected[t.node+"/"+id] }); other != "" {
+			skip(t, fmt.Sprintf("shares a GPU with %s", other))
+			continue
+		}
+		grant, err := s.Engine.RequestLease(scheduler.LeaseRequest{
+			LeaseID: fmt.Sprintf("unload_%s_%d", t.inst.ID, time.Now().UnixNano()),
+			NodeID:  t.node,
+			Owner:   "dashboard",
+			Purpose: "unload",
+			GPUs:    append([]string(nil), t.inst.AllocatedGPUs...),
+		})
+		if err != nil {
+			skip(t, err.Error())
+			continue
+		}
+		if _, err := s.Engine.ReleaseLeaseByID(grant.LeaseID); err != nil {
+			skip(t, "evicted but transient lease release failed: "+err.Error())
+			continue
+		}
+		if len(grant.DrainingInstances) > 0 {
+			skip(t, "became busy; marked draining")
+			continue
+		}
+		unloaded = append(unloaded, t.node+"/"+t.inst.ID)
+	}
+
+	status := http.StatusOK
+	if len(unloaded) == 0 {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, map[string]any{"status": "unloaded", "unloaded": unloaded, "skipped": skipped})
+}
+
+// sharedGPUTenant returns the ID of a non-failed instance (other than inst and anything isSelected reports)
+// that holds one of inst's GPUs, or "" when inst has its cards to itself.
+func sharedGPUTenant(inst scheduler.InstanceStatusSummary, all []scheduler.InstanceStatusSummary, isSelected func(string) bool) string {
+	mine := make(map[string]bool, len(inst.AllocatedGPUs))
+	for _, p := range inst.AllocatedGPUs {
+		mine[p] = true
+	}
+	for _, o := range all {
+		if o.ID == inst.ID || o.Status == types.InstanceFailed || isSelected(o.ID) {
+			continue
+		}
+		for _, p := range o.AllocatedGPUs {
+			if mine[p] {
+				return o.ID
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request, adminOnly bool) (*config.APIKeySpec, bool) {

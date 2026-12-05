@@ -493,6 +493,128 @@
     letter-spacing: 0.05em;
     color: var(--dim);
   }
+
+  /* Admin controls (hidden until an admin key is verified for this tab) */
+  button:focus-visible, input:focus-visible { outline: 1px solid var(--hip); outline-offset: 1px; }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button:disabled:hover { color: var(--muted); border-color: var(--border); background: var(--surface); }
+  .admin-btn { display: inline-flex; align-items: center; gap: 6px; }
+  .admin-btn svg { display: block; }
+  .admin-btn.on { color: var(--sage); border-color: rgba(110, 168, 135, 0.35); }
+  .admin-btn.on .dot { background: var(--sage); }
+  .btn-sm { padding: 2px 8px; font-size: 10.5px; line-height: 1.5; }
+  .btn-warn:hover { color: var(--amber); border-color: rgba(217, 160, 74, 0.45); }
+  .btn-danger:hover, .btn-danger.armed { color: var(--rose); border-color: rgba(217, 100, 100, 0.5); background: var(--rose-bg); }
+  .btn-accent { color: var(--hip-soft); border-color: rgba(217, 91, 50, 0.4); }
+  .btn-accent:hover { color: var(--cream); background: var(--hip-bg); border-color: var(--hip); }
+  .node-admin {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding-top: 9px;
+    border-top: 1px dashed var(--border);
+  }
+  .inst-row .inst-act { margin-left: 8px; }
+  .lease-box { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .lease-x {
+    background: transparent;
+    border: 1px solid transparent;
+    color: #F3C2C2;
+    padding: 0 6px;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .lease-x:hover, .lease-x.armed { background: rgba(217, 100, 100, 0.22); border-color: rgba(217, 100, 100, 0.5); color: var(--cream); }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(10, 12, 17, 0.62);
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 14vh 16px 16px;
+    z-index: 40;
+  }
+  .modal-backdrop[hidden] { display: none; }
+  .modal {
+    width: 100%;
+    max-width: 360px;
+    background: var(--surface);
+    border: 1px solid var(--border-hi);
+    border-top: 3px solid var(--hip);
+    border-radius: 8px;
+    padding: 16px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  }
+  .modal h2 { margin: 0 0 4px; font-size: 14px; color: var(--cream); font-weight: 700; }
+  .modal p { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+  .field {
+    width: 100%;
+    background: var(--bg);
+    color: var(--cream);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 7px 9px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .field:focus { border-color: var(--hip); outline: none; }
+  .modal-err { min-height: 16px; margin-top: 6px; font-family: var(--mono); font-size: 11px; color: var(--rose); }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+
+  .popover {
+    position: fixed;
+    z-index: 30;
+    width: 236px;
+    background: var(--surface);
+    border: 1px solid var(--border-hi);
+    border-radius: 7px;
+    padding: 11px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .popover[hidden] { display: none; }
+  .pop-title { font-family: var(--mono); font-size: 10.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  .seg { display: flex; gap: 4px; }
+  .seg button { flex: 1; }
+  .seg button.sel { color: var(--cream); background: var(--hip-bg); border-color: var(--hip); }
+
+  .toasts {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .toast {
+    max-width: min(360px, calc(100vw - 32px));
+    background: var(--surface-2);
+    border: 1px solid var(--border-hi);
+    border-left: 3px solid var(--sage);
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--cream);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+    animation: toastIn 0.16s ease-out;
+    word-break: break-word;
+  }
+  .toast.err { border-left-color: var(--rose); }
+  .toast.warn { border-left-color: var(--amber); }
+  @keyframes toastIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { .toast { animation: none; } }
 </style>
 </head>
 <body>
@@ -521,6 +643,8 @@
       <div class="controls">
         <span class="live-pill" id="livePill"><span class="dot"></span><span id="liveText">LIVE</span></span>
         <button id="toggleBtn" type="button">Pause</button>
+        <button id="reloadBtn" type="button" class="btn-accent" data-act="reload" hidden>Reload Config</button>
+        <button id="adminBtn" type="button" class="admin-btn" aria-haspopup="dialog"></button>
       </div>
     </div>
   </header>
@@ -558,6 +682,35 @@
   </footer>
 </div>
 
+<div class="modal-backdrop" id="adminModal" hidden>
+  <form class="modal" id="adminForm" role="dialog" aria-modal="true" aria-labelledby="adminTitle" autocomplete="off">
+    <h2 id="adminTitle">Unlock admin controls</h2>
+    <p>Enter an admin-scope API key. It is kept in this tab only and cleared when the tab closes.</p>
+    <input class="field" id="adminKeyInput" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false" aria-label="Admin API key">
+    <div class="modal-err" id="adminErr" role="alert"></div>
+    <div class="modal-actions">
+      <button type="button" id="adminCancel">Cancel</button>
+      <button type="submit" class="btn-accent" id="adminSubmit">Unlock</button>
+    </div>
+  </form>
+</div>
+
+<div class="popover" id="leasePop" role="dialog" aria-label="Lease GPUs" hidden>
+  <div class="pop-title" id="leasePopTitle">Lease GPUs</div>
+  <div class="seg" id="leaseTTL">
+    <button type="button" class="btn-sm" data-ttl="900">15m</button>
+    <button type="button" class="btn-sm sel" data-ttl="3600">1h</button>
+    <button type="button" class="btn-sm" data-ttl="14400">4h</button>
+  </div>
+  <input class="field" id="leaseLabel" type="text" maxlength="40" placeholder="label (e.g. gaming)" autocomplete="off" spellcheck="false" aria-label="Lease label">
+  <div class="modal-actions" style="margin-top:0">
+    <button type="button" class="btn-sm" id="leaseCancel">Cancel</button>
+    <button type="button" class="btn-sm btn-accent" id="leaseConfirm">Lease all GPUs</button>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
 <script>
 (() => {
   // Warm Chinook-harmonized session swatches (cream, vermilion, glacier blue, sage, ochre, dusty rose)
@@ -569,6 +722,35 @@
   let showIdle = false;
   let selectedSession = null;
   let lastData = null;
+
+  // Admin state: the key lives only in this tab's sessionStorage, never in persistent storage or URLs.
+  const ADMIN_KEY_STORE = 'tarmac.adminKey';
+  let adminKey = null;
+  let adminName = '';
+  let armed = null;          // action key awaiting a confirming second click
+  let armedTimer = null;
+  const pending = new Set(); // action keys with a request in flight
+  try { adminKey = sessionStorage.getItem(ADMIN_KEY_STORE) || null; } catch (_) { adminKey = null; }
+
+  function fmtLeaseLeft(l) {
+    const t = l.expires_at ? Date.parse(l.expires_at) : NaN;
+    if (isNaN(t) || new Date(t).getUTCFullYear() < 2000) return '';
+    const s = (t - Date.now()) / 1000;
+    return s > 0 ? ` · ${fmtDur(s)} left` : ' · expiring';
+  }
+  function nodeAdminHTML(n, gpuCount) {
+    const draining = n.health === 'draining';
+    const dk = (draining ? 'undrain:' : 'drain:') + n.id;
+    const lk = 'lease:' + n.id;
+    const hasLease = (n.leases || []).length > 0;
+    const leaseTitle = !gpuCount ? 'No GPUs reported on this node' : (hasLease ? 'GPUs already leased' : 'Lease every GPU on this node');
+    return `
+      <div class="node-admin">
+        <button type="button" class="btn-sm ${draining ? '' : 'btn-warn'}" data-act="${draining ? 'undrain' : 'drain'}" data-node="${esc(n.id)}" title="${draining ? 'Return node to service' : 'Stop routing new work to this node'}"${pending.has(dk) ? ' disabled' : ''}>${draining ? 'Undrain' : 'Drain'}</button>
+        <button type="button" class="btn-sm" data-act="lease-open" data-node="${esc(n.id)}" title="${leaseTitle}"${!gpuCount || hasLease || pending.has(lk) ? ' disabled' : ''}>Lease GPUs</button>
+      </div>
+    `;
+  }
 
   function esc(v) {
     return String(v ?? '').replace(/[&<>"']/g, c => ({
@@ -743,9 +925,17 @@
       }
       const rightTags = [foreignBusy ? '<span class="badge b-rose">FOREIGN-BUSY</span>' : '', archBadge].filter(Boolean).join(' ');
 
-      const leaseHTML = (n.leases || []).map(l => `
-        <div class="lease-box">LEASED: ${esc(l.purpose || l.owner)} (${(l.allocated_gpus || []).length} GPU${(l.allocated_gpus || []).length === 1 ? '' : 's'})</div>
-      `).join('');
+      const leaseHTML = (n.leases || []).map(l => {
+        let rel = '';
+        if (adminKey && l.id) {
+          const k = 'release:' + l.id;
+          const armedNow = armed === k;
+          rel = `<button type="button" class="lease-x ${armedNow ? 'armed' : ''}" data-act="release" data-lease="${esc(l.id)}" title="Release lease ${esc(l.id)}" aria-label="Release lease"${pending.has(k) ? ' disabled' : ''}>${armedNow ? 'Release?' : '×'}</button>`;
+        }
+        return `
+        <div class="lease-box"><span>LEASED: ${esc(l.purpose || l.owner)} (${(l.allocated_gpus || []).length} GPU${(l.allocated_gpus || []).length === 1 ? '' : 's'})${fmtLeaseLeft(l)}</span>${rel}</div>
+      `;
+      }).join('');
 
       const llmInsts = (n.instances || []).filter(i => i.model);
       const starting = n.pending_starts || [];
@@ -769,12 +959,19 @@
             let pips = '';
             for (let k = 0; k < total; k++) pips += `<span class="pip ${k < used ? 'used ' + archCls : ''}"></span>`;
             const st = inst.quarantined ? ' <span class="badge b-rose">quarantined</span>' : '';
+            let act = '';
+            if (adminKey) {
+              const k = 'unload:' + n.id + '/' + inst.id;
+              const armedNow = armed === k;
+              const busy = (inst.in_flight || 0) > 0;
+              act = `<button type="button" class="btn-sm btn-danger inst-act ${armedNow ? 'armed' : ''}" data-act="unload" data-node="${esc(n.id)}" data-inst="${esc(inst.id)}" data-recipe="${esc(inst.recipe)}" title="${busy ? 'Busy: wait for in-flight turns to finish' : 'Unload ' + esc(inst.recipe)}"${busy || pending.has(k) ? ' disabled' : ''}>${armedNow ? 'Confirm' : 'Unload'}</button>`;
+            }
             return `
               <div class="inst-row">
                 <span class="mono inst-recipe">${esc(inst.recipe)}${st}</span>
                 <span class="mono">
                   <span class="pips">${pips}</span>${inst.in_flight}/${inst.slots_total}
-                  <span class="muted"> · ${(inst.decode_tps || 0).toFixed(0)} tok/s</span>
+                  <span class="muted"> · ${(inst.decode_tps || 0).toFixed(0)} tok/s</span>${act}
                 </span>
               </div>
             `;
@@ -792,6 +989,7 @@
           <div class="hw-line">${hwSummary}</div>
           ${leaseHTML}
           ${instHTML}
+          ${adminKey ? nodeAdminHTML(n, gpus.length) : ''}
         </div>
       `;
     }).join('');
@@ -866,16 +1064,18 @@
     document.getElementById('footerMeta').textContent = `UPTIME ${fmtDur(d.uptime_s)} · UPDATED ${fmtTime(d.timestamp)}`;
   }
 
-  async function poll() {
-    if (paused) return;
+  async function poll(force) {
+    if (paused && !force) return;
     const pill = document.getElementById('livePill');
     const txt = document.getElementById('liveText');
     try {
       const res = await fetch('/api/dashboard', { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
-      pill.classList.remove('err', 'paused');
-      txt.textContent = 'LIVE';
+      if (!paused) {
+        pill.classList.remove('err', 'paused');
+        txt.textContent = 'LIVE';
+      }
       render(data);
     } catch (e) {
       pill.classList.add('err');
@@ -899,6 +1099,300 @@
       poll();
     }
   };
+
+  // ---- Admin controls -------------------------------------------------------
+  const LOCK_SVG = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>';
+
+  function rerender() { if (lastData) render(lastData); }
+
+  function toast(msg, kind) {
+    const box = document.getElementById('toasts');
+    const el = document.createElement('div');
+    el.className = 'toast' + (kind ? ' ' + kind : '');
+    el.setAttribute('role', kind === 'err' ? 'alert' : 'status');
+    el.textContent = msg;
+    box.appendChild(el);
+    while (box.children.length > 4) box.removeChild(box.firstChild);
+    setTimeout(() => el.remove(), kind === 'err' ? 6000 : 3500);
+  }
+
+  function syncAdminUI() {
+    const btn = document.getElementById('adminBtn');
+    if (adminKey) {
+      btn.classList.add('on');
+      btn.innerHTML = '<span class="dot"></span>Admin · Lock';
+      btn.title = adminName ? `Unlocked as ${adminName}. Click to lock.` : 'Click to lock admin controls';
+    } else {
+      btn.classList.remove('on');
+      btn.innerHTML = LOCK_SVG + 'Admin';
+      btn.title = 'Unlock admin controls';
+    }
+    const reloadBtn = document.getElementById('reloadBtn');
+    reloadBtn.hidden = !adminKey;
+    reloadBtn.disabled = pending.has('reload');
+    if (!adminKey) closeLeasePop();
+    rerender();
+  }
+
+  function setAdmin(key, name) {
+    adminKey = key;
+    adminName = name || '';
+    try {
+      if (key) sessionStorage.setItem(ADMIN_KEY_STORE, key);
+      else sessionStorage.removeItem(ADMIN_KEY_STORE);
+    } catch (_) { /* storage blocked: key stays in memory for this page only */ }
+    disarm();
+    syncAdminUI();
+  }
+
+  function disarm() {
+    armed = null;
+    if (armedTimer) { clearTimeout(armedTimer); armedTimer = null; }
+  }
+  // Destructive actions need a second click within 4s.
+  function armOrConfirm(k) {
+    if (armed === k) { disarm(); return true; }
+    disarm();
+    armed = k;
+    armedTimer = setTimeout(() => { armed = null; armedTimer = null; rerender(); }, 4000);
+    rerender();
+    return false;
+  }
+
+  async function checkKey(key) {
+    const res = await fetch('/api/admin/auth', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { 'Authorization': 'Bearer ' + key }
+    });
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* non-JSON */ }
+    return { status: res.status, data };
+  }
+
+  async function adminCall(method, path, body) {
+    if (!adminKey) return null;
+    const opts = {
+      method,
+      cache: 'no-store',
+      headers: { 'Authorization': 'Bearer ' + adminKey }
+    };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    let res;
+    try {
+      res = await fetch(path, opts);
+    } catch (e) {
+      toast('Network error: ' + (e && e.message ? e.message : 'request failed'), 'err');
+      return null;
+    }
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* non-JSON */ }
+    if (res.status === 401 || res.status === 403) {
+      setAdmin(null);
+      toast(res.status === 401 ? 'Admin key rejected. Controls locked.' : 'Key lacks admin scope. Controls locked.', 'err');
+      return null;
+    }
+    return { ok: res.ok, status: res.status, data: data || {} };
+  }
+
+  async function runAction(k, method, path, body, describe) {
+    if (pending.has(k)) return;
+    pending.add(k);
+    if (k === 'reload') document.getElementById('reloadBtn').disabled = true;
+    rerender();
+    try {
+      const r = await adminCall(method, path, body);
+      if (!r) return;
+      if (r.ok) {
+        const msg = describe(r.data);
+        toast(msg.text || msg, msg.kind);
+      } else {
+        toast(r.data.error || `Request failed (HTTP ${r.status})`, 'err');
+      }
+    } finally {
+      pending.delete(k);
+      if (k === 'reload') document.getElementById('reloadBtn').disabled = false;
+      await poll(true);
+    }
+  }
+
+  // Unlock modal
+  const modal = document.getElementById('adminModal');
+  const keyInput = document.getElementById('adminKeyInput');
+  const errEl = document.getElementById('adminErr');
+  let modalReturnFocus = null;
+  function openModal() {
+    modalReturnFocus = document.activeElement;
+    errEl.textContent = '';
+    keyInput.value = '';
+    modal.hidden = false;
+    keyInput.focus();
+  }
+  function closeModal() {
+    modal.hidden = true;
+    keyInput.value = '';
+    if (modalReturnFocus && modalReturnFocus.focus) modalReturnFocus.focus();
+  }
+  document.getElementById('adminBtn').onclick = () => {
+    if (adminKey) {
+      setAdmin(null);
+      toast('Admin controls locked.');
+    } else {
+      openModal();
+    }
+  };
+  document.getElementById('adminCancel').onclick = closeModal;
+  modal.addEventListener('mousedown', e => { if (e.target === modal) closeModal(); });
+  document.getElementById('adminForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const key = keyInput.value.trim();
+    if (!key) { errEl.textContent = 'Enter an API key.'; return; }
+    const submit = document.getElementById('adminSubmit');
+    submit.disabled = true;
+    errEl.textContent = '';
+    try {
+      const r = await checkKey(key);
+      if (r.status === 200 && r.data && r.data.ok) {
+        closeModal();
+        setAdmin(key, r.data.key);
+        toast(`Admin unlocked${r.data.key ? ' as ' + r.data.key : ''}.`);
+      } else if (r.status === 403) {
+        errEl.textContent = 'This key does not have admin scope.';
+      } else if (r.status === 401) {
+        errEl.textContent = 'Invalid API key.';
+      } else {
+        errEl.textContent = (r.data && r.data.error) || `Unexpected response (HTTP ${r.status}).`;
+      }
+    } catch (_) {
+      errEl.textContent = 'Could not reach Tarmac.';
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  // Lease popover (lives outside the re-rendered node grid so typing is never interrupted)
+  const pop = document.getElementById('leasePop');
+  const labelInput = document.getElementById('leaseLabel');
+  let leaseNode = null;
+  let leaseTTL = 3600;
+  function openLeasePop(nodeID, anchor) {
+    leaseNode = nodeID;
+    document.getElementById('leasePopTitle').textContent = `Lease GPUs · ${nodeID}`;
+    labelInput.value = '';
+    pop.hidden = false;
+    const r = anchor.getBoundingClientRect();
+    const w = pop.offsetWidth;
+    const h = pop.offsetHeight;
+    let left = Math.min(Math.max(8, r.right - w), window.innerWidth - w - 8);
+    let top = r.bottom + 6;
+    if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+    pop.style.left = left + 'px';
+    pop.style.top = top + 'px';
+    labelInput.focus();
+  }
+  function closeLeasePop() {
+    pop.hidden = true;
+    leaseNode = null;
+  }
+  document.getElementById('leaseTTL').addEventListener('click', e => {
+    const b = e.target.closest('button[data-ttl]');
+    if (!b) return;
+    leaseTTL = parseInt(b.getAttribute('data-ttl'), 10) || 3600;
+    document.querySelectorAll('#leaseTTL button').forEach(x => x.classList.toggle('sel', x === b));
+  });
+  document.getElementById('leaseCancel').onclick = closeLeasePop;
+  function submitLease() {
+    if (!leaseNode) return;
+    const node = leaseNode;
+    const label = labelInput.value.trim().slice(0, 40);
+    closeLeasePop();
+    runAction('lease:' + node, 'POST', '/api/admin/leases', {
+      node,
+      owner: 'dashboard' + (adminName ? ':' + adminName : ''),
+      purpose: label || 'maintenance',
+      all_gpus: true,
+      ttl_seconds: leaseTTL
+    }, g => {
+      const n = (g.allocated_gpus || []).length;
+      const drainingN = (g.draining_instances || []).length;
+      return drainingN
+        ? { text: `Leased ${n} GPU${n === 1 ? '' : 's'} on ${node}; waiting for ${drainingN} busy instance${drainingN === 1 ? '' : 's'} to drain.`, kind: 'warn' }
+        : `Leased ${n} GPU${n === 1 ? '' : 's'} on ${node} for ${fmtDur(leaseTTL)}.`;
+    });
+  }
+  document.getElementById('leaseConfirm').onclick = submitLease;
+  labelInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitLease(); } });
+  document.addEventListener('mousedown', e => {
+    if (!pop.hidden && !pop.contains(e.target) && !e.target.closest('[data-act="lease-open"]')) closeLeasePop();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if (!modal.hidden) closeModal();
+    else if (!pop.hidden) closeLeasePop();
+    else if (armed) { disarm(); rerender(); }
+  });
+
+  // Delegated clicks for controls inside re-rendered markup
+  document.addEventListener('click', e => {
+    const b = e.target.closest('button[data-act]');
+    if (!b || b.disabled || !adminKey) return;
+    const act = b.getAttribute('data-act');
+    const node = b.getAttribute('data-node') || '';
+    switch (act) {
+      case 'reload':
+        runAction('reload', 'POST', '/api/admin/reload', undefined, () => 'Configuration reloaded.');
+        break;
+      case 'drain':
+      case 'undrain':
+        runAction(act + ':' + node, 'POST', `/api/admin/nodes/${encodeURIComponent(node)}/${act}`, undefined,
+          () => act === 'drain' ? `${node} draining: no new work will be routed.` : `${node} back in service.`);
+        break;
+      case 'lease-open':
+        if (!pop.hidden && leaseNode === node) closeLeasePop();
+        else openLeasePop(node, b);
+        break;
+      case 'release': {
+        const id = b.getAttribute('data-lease') || '';
+        const k = 'release:' + id;
+        if (!armOrConfirm(k)) return;
+        runAction(k, 'DELETE', `/api/admin/leases/${encodeURIComponent(id)}`, undefined, r => {
+          const restored = (r.restored || []).length;
+          return `Lease released${restored ? `; restoring ${restored} instance${restored === 1 ? '' : 's'}` : ''}.`;
+        });
+        break;
+      }
+      case 'unload': {
+        const inst = b.getAttribute('data-inst') || '';
+        const recipe = b.getAttribute('data-recipe') || '';
+        const k = 'unload:' + node + '/' + inst;
+        if (!armOrConfirm(k)) return;
+        runAction(k, 'POST', '/api/admin/unload', { node_id: node, instance_id: inst, recipe }, r => {
+          const skipped = r.skipped || [];
+          return skipped.length
+            ? { text: `Unloaded ${(r.unloaded || []).length}; skipped ${skipped.map(s => `${s.recipe} (${s.reason})`).join(', ')}`, kind: 'warn' }
+            : `Unloaded ${recipe} on ${node}.`;
+        });
+        break;
+      }
+    }
+  });
+
+  syncAdminUI();
+  if (adminKey) {
+    // Re-validate a key restored from this tab's sessionStorage; lock silently if it no longer works.
+    checkKey(adminKey).then(r => {
+      if (r.status === 200 && r.data && r.data.ok) {
+        adminName = r.data.key || '';
+        syncAdminUI();
+      } else if (r.status === 401 || r.status === 403) {
+        setAdmin(null);
+        toast('Saved admin key is no longer valid. Controls locked.', 'err');
+      }
+    }).catch(() => { /* offline: keep state; the next admin call re-checks */ });
+  }
 
   if (window.__TARMAC_MOCK__) {
     render(window.__TARMAC_MOCK__);

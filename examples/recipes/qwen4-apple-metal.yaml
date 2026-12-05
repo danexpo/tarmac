@@ -1,0 +1,51 @@
+# Example Apple Silicon (Metal) recipe using the zero-systemd `process` driver.
+# Works natively on macOS (Mac Studio / MacBook Pro) as well as non-systemd Linux containers.
+recipe: qwen4-apple-metal
+model: qwen4
+capabilities:
+  context: 65536
+  vision: true
+  tools: true
+  slots: 2
+requires:
+  gpu_count: 1
+  backend: metal
+  min_free_vram_gb: 24
+  ram_gb: 4
+priors:
+  cold_load_s: 12
+  prefill_tps: 900
+  decode_tps: 65
+lifecycle:
+  driver: process
+  stop_timeout_s: 10
+  ttl_s: 900
+  command:
+    - "/opt/homebrew/bin/llama-server"
+    - "-m"
+    - "/Users/shared/models/Qwen4-35B-A3B-Q4_K_M.gguf"
+    - "--mmproj"
+    - "/Users/shared/models/mmproj-BF16.gguf"
+    - "--jinja"
+    - "--metrics"
+    - "--slots"
+    - "--host"
+    - "127.0.0.1"
+    - "--port"
+    - "${PORT}"
+    - "-c"
+    - "65536"
+    - "-np"
+    - "2"
+    - "-ngl"
+    - "99"
+  startup_retries: 1
+  health_url: "http://127.0.0.1:${PORT}/health"
+  health_timeout_s: 120
+telemetry:
+  adapter: llamacpp
+  url: "http://127.0.0.1:${PORT}/metrics"
+  slots_url: "http://127.0.0.1:${PORT}/slots"
+protocol:
+  adapter: llm-api
+  upstream: "http://127.0.0.1:${PORT}"

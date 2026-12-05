@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,7 +50,7 @@ func ProbeNvidiaGPU(ctx context.Context, cfg ProbeConfig) ([]types.GPUState, err
 	cfg = cfg.withDefaults()
 	bin := cfg.NvidiaSMIPath
 	if bin == "" {
-		p, err := exec.LookPath("nvidia-smi")
+		p, err := findNvidiaSMI()
 		if err != nil {
 			if fallback, ferr := probeProcNvidiaGPUs(cfg); ferr == nil && len(fallback) > 0 {
 				return fallback, nil
@@ -86,6 +87,35 @@ func ProbeNvidiaGPU(ctx context.Context, cfg ProbeConfig) ([]types.GPUState, err
 		return nil, fmt.Errorf("%w: nvidia-smi listed no GPUs", ErrVendorAbsent)
 	}
 	return gpus, nil
+}
+
+// findNvidiaSMI looks nvidia-smi up on PATH (nvidia-smi.exe via PATHEXT on
+// Windows), then in the Windows driver's install locations, which are often
+// not on PATH.
+func findNvidiaSMI() (string, error) {
+	p, err := exec.LookPath("nvidia-smi")
+	if err == nil || runtime.GOOS != "windows" {
+		return p, err
+	}
+	for _, c := range windowsNvidiaSMICandidates(os.Getenv) {
+		if st, serr := os.Stat(c); serr == nil && !st.IsDir() {
+			return c, nil
+		}
+	}
+	return "", err
+}
+
+// windowsNvidiaSMICandidates lists where NVIDIA's Windows driver installs
+// nvidia-smi.exe: System32 (DCH drivers) and the legacy NVSMI folder.
+func windowsNvidiaSMICandidates(getenv func(string) string) []string {
+	var out []string
+	if root := getenv("SystemRoot"); root != "" {
+		out = append(out, root+`\System32\nvidia-smi.exe`)
+	}
+	if pf := getenv("ProgramFiles"); pf != "" {
+		out = append(out, pf+`\NVIDIA Corporation\NVSMI\nvidia-smi.exe`)
+	}
+	return out
 }
 
 // probeProcNvidiaGPUs reads /proc/driver/nvidia/gpus/*/information as a fallback

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -23,9 +24,13 @@ var (
 )
 
 // ProbeIntelGPU reads discrete Intel Arc GPUs (vendor 0x8086, i915 or xe) under
-// <SysfsRoot>/class/drm. Integrated GPUs without a >=1 GiB local VRAM BAR
+// <SysfsRoot>/class/drm (Linux; elsewhere ErrVendorAbsent unless SysfsRoot
+// is set). Integrated GPUs without a >=1 GiB local VRAM BAR
 // (resource2) are skipped. Backend is reported as "vulkan".
 func ProbeIntelGPU(cfg ProbeConfig) ([]types.GPUState, error) {
+	if sysfsAbsent(cfg) {
+		return nil, fmt.Errorf("%w: no DRM sysfs on %s", ErrVendorAbsent, runtime.GOOS)
+	}
 	cfg = cfg.withDefaults()
 	drmDir := filepath.Join(cfg.SysfsRoot, "class", "drm")
 	entries, err := os.ReadDir(drmDir)

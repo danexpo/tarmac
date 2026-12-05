@@ -16,6 +16,17 @@ const (
 	DriverSystemdScope = "systemd-scope"
 	DriverSystemdUnit  = "systemd-unit"
 	DriverExternal     = "external"
+	// DriverProcess spawns lifecycle.command directly as a child process group
+	// (no systemd); it works on Linux, macOS and Windows.
+	DriverProcess = "process"
+)
+
+// Backend names a recipe can require. BackendApple is an alias that
+// ParseRecipe normalizes to BackendMetal, the backend hwprobe reports for
+// Apple Silicon GPUs.
+const (
+	BackendMetal = "metal"
+	BackendApple = "apple"
 )
 
 // Telemetry adapters.
@@ -82,7 +93,18 @@ func ParseRecipe(data []byte) (types.RecipeSpec, error) {
 	if err := ValidateRecipe(r); err != nil {
 		return types.RecipeSpec{}, err
 	}
+	r.Requires.Backend = NormalizeBackend(r.Requires.Backend)
 	return r, nil
+}
+
+// NormalizeBackend maps backend aliases onto the names hwprobe reports:
+// "apple" (any case) and "Metal" become "metal". Other values are returned
+// unchanged.
+func NormalizeBackend(b string) string {
+	if strings.EqualFold(b, BackendApple) || strings.EqualFold(b, BackendMetal) {
+		return BackendMetal
+	}
+	return b
 }
 
 // ValidateRecipe checks a recipe's structural invariants.
@@ -151,7 +173,7 @@ func ValidateRecipe(r types.RecipeSpec) error {
 	// Lifecycle.
 	l := r.Lifecycle
 	switch l.Driver {
-	case DriverSystemdScope:
+	case DriverSystemdScope, DriverProcess:
 		if len(l.Command) == 0 {
 			return wrap("lifecycle.command is required for driver %s", l.Driver)
 		}
@@ -161,7 +183,7 @@ func ValidateRecipe(r types.RecipeSpec) error {
 		}
 	case DriverExternal:
 	default:
-		return wrap("lifecycle.driver %q is invalid (want %s, %s, or %s)", l.Driver, DriverSystemdScope, DriverSystemdUnit, DriverExternal)
+		return wrap("lifecycle.driver %q is invalid (want %s, %s, %s, or %s)", l.Driver, DriverSystemdScope, DriverSystemdUnit, DriverProcess, DriverExternal)
 	}
 	if l.StartupRetries < 0 || l.HealthTimeoutS < 0 || (l.TTLS != nil && *l.TTLS < 0) {
 		return wrap("lifecycle startup_retries, health_timeout_s and ttl_s must be >= 0")

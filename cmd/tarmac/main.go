@@ -8,7 +8,7 @@ import (
 	"github.com/danexpo/tarmac/internal/config"
 )
 
-var version = "0.1.1-dev"
+var version = "0.2.0-dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -21,6 +21,8 @@ func main() {
 	case "version", "-v", "--version":
 		fmt.Printf("tarmac %s\n", version)
 		return
+	case "init":
+		err = runInit(os.Args[2:])
 	case "validate":
 		err = runValidate(os.Args[2:])
 	case "up":
@@ -106,6 +108,7 @@ func printUsage() {
 	fmt.Println(`tarmac — hardware-aware local LLM fleet router & scheduler
 
 Usage:
+  tarmac init        [--dir ./tarmac-config] [--mode single|coordinator|agent] [--node <id>] [--coordinator-url URL] [--force]
   tarmac up          --config <coordinator.yaml> --recipes <dir> [--node <id>]
   tarmac coordinator --config <coordinator.yaml> [--recipes <dir>]
   tarmac agent       --node <id> --coordinator <url> --cluster-key <file> --recipes <dir>

@@ -22,6 +22,44 @@ const (
 	maxBodyBytes = 8 << 20
 )
 
+// ErrEndpointUnsupported marks a one-time notice that a backend answered a
+// telemetry endpoint with HTTP 404/405/501 (e.g. vLLM, SGLang or Ollama have no
+// llama.cpp /slots). The poller stops probing that endpoint until the target
+// is redefined via UpdateTargets; the backend's health is unaffected. Callers
+// can match it with errors.Is and log it at info level.
+var ErrEndpointUnsupported = errors.New("telemetry endpoint not supported by backend; probing disabled")
+
+// HTTPStatusError is returned for a non-2xx answer from a polled endpoint.
+type HTTPStatusError struct {
+	URL        string
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("GET %s: HTTP %d", e.URL, e.StatusCode)
+}
+
+// endpointMissing reports whether err means the endpoint does not exist on
+// this backend (as opposed to a transient failure): 404/405 from vLLM, SGLang
+// or Ollama, or 501 from llama-server started without --slots.
+func endpointMissing(err error) bool {
+	var se *HTTPStatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	}
+	return false
+}
+
+// endpointSupport remembers telemetry endpoints a backend has said it lacks.
+type endpointSupport struct {
+	noSlots   bool // SlotsURL answered 404/405/501
+	noMetrics bool // MetricsURL answered 404/405/501 while HealthURL was healthy
+}
+
 // ExternalTarget is one backend the coordinator polls directly (no node agent).
 type ExternalTarget struct {
 	ID          string // stable key reported to OnUpdate
@@ -76,6 +114,7 @@ type targetState struct {
 	hasGood  bool
 	jsonPrev JSONDelta
 	llamPrev LlamaCppDelta
+	support  endpointSupport
 }
 
 // Poller polls a hot-reloadable set of ExternalTargets on a fixed interval.
@@ -140,6 +179,7 @@ func (p *Poller) UpdateTargets(targets []ExternalTarget) {
 				st.target = t
 				st.jsonPrev = JSONDelta{}
 				st.llamPrev = LlamaCppDelta{}
+				st.support = endpointSupport{} // re-probe endpoints of a redefined target
 			}
 			next[t.ID] = st
 			continue
@@ -228,10 +268,10 @@ func (p *Poller) pollRound(ctx context.Context) {
 func (p *Poller) probe(ctx context.Context, st *targetState) {
 	p.mu.Lock()
 	t := st.target
-	jsonPrev, llamPrev := st.jsonPrev, st.llamPrev
+	jsonPrev, llamPrev, support := st.jsonPrev, st.llamPrev, st.support
 	p.mu.Unlock()
 
-	alive, snap, parsed, errs := p.check(ctx, t, &jsonPrev, &llamPrev)
+	alive, snap, parsed, errs := p.check(ctx, t, &jsonPrev, &llamPrev, &support)
 	now := p.now()
 
 	p.mu.Lock()
@@ -241,7 +281,7 @@ func (p *Poller) probe(ctx context.Context, st *targetState) {
 		p.mu.Unlock()
 		return
 	}
-	st.jsonPrev, st.llamPrev = jsonPrev, llamPrev
+	st.jsonPrev, st.llamPrev, st.support = jsonPrev, llamPrev, support
 	if alive {
 		st.lastOK = now
 		if parsed {
@@ -291,9 +331,14 @@ func (p *Poller) probe(ctx context.Context, st *targetState) {
 }
 
 // check performs the HTTP requests for one target. alive reports liveness;
-// parsed reports whether snap holds freshly parsed metrics.
-func (p *Poller) check(ctx context.Context, t ExternalTarget, jsonPrev *JSONDelta, llamPrev *LlamaCppDelta) (alive bool, snap Snapshot, parsed bool, errs []error) {
+// parsed reports whether snap holds freshly parsed metrics. support records
+// endpoints the backend lacks (404/405) so later probes skip them.
+func (p *Poller) check(ctx context.Context, t ExternalTarget, jsonPrev *JSONDelta, llamPrev *LlamaCppDelta, support *endpointSupport) (alive bool, snap Snapshot, parsed bool, errs []error) {
 	wantMetrics := t.MetricsURL != "" && t.Adapter != AdapterProxyOnly && t.Adapter != ""
+	if wantMetrics && t.HealthURL != "" && support.noMetrics {
+		// Metrics endpoint known missing: behave like proxy-only on health alone.
+		wantMetrics = false
+	}
 
 	if t.HealthURL != "" {
 		if _, err := p.get(ctx, t, t.HealthURL); err != nil {
@@ -309,6 +354,12 @@ func (p *Poller) check(ctx context.Context, t ExternalTarget, jsonPrev *JSONDelt
 
 	body, err := p.get(ctx, t, t.MetricsURL)
 	if err != nil {
+		if alive && endpointMissing(err) {
+			// Healthy OpenAI-compatible engine without this metrics endpoint:
+			// note it once and fall back to health-only liveness.
+			support.noMetrics = true
+			return true, Snapshot{}, false, []error{fmt.Errorf("metrics: %w (%w)", ErrEndpointUnsupported, err)}
+		}
 		return alive, Snapshot{}, false, []error{fmt.Errorf("metrics: %w", err)}
 	}
 	switch t.Adapter {
@@ -318,11 +369,16 @@ func (p *Poller) check(ctx context.Context, t ExternalTarget, jsonPrev *JSONDelt
 		snap, err = ParseComfyUIQueue(body)
 	case AdapterLlamaCpp:
 		var slots []byte
-		if t.SlotsURL != "" {
+		if t.SlotsURL != "" && !support.noSlots {
 			s, serr := p.get(ctx, t, t.SlotsURL)
-			if serr != nil {
+			switch {
+			case serr != nil && endpointMissing(serr):
+				// e.g. llama-server without --slots, or a non-llama.cpp engine.
+				support.noSlots = true
+				errs = append(errs, fmt.Errorf("slots: %w (%w)", ErrEndpointUnsupported, serr))
+			case serr != nil:
 				errs = append(errs, fmt.Errorf("slots: %w", serr))
-			} else {
+			default:
 				slots = s
 			}
 		}
@@ -363,7 +419,7 @@ func (p *Poller) get(ctx context.Context, t ExternalTarget, url string) ([]byte,
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
+		return nil, &HTTPStatusError{URL: url, StatusCode: resp.StatusCode}
 	}
 	return body, nil
 }

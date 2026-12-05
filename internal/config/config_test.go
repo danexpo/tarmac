@@ -594,6 +594,69 @@ protocol: { adapter: llm-api }
 	}
 }
 
+func TestParseRecipeProcessDriver(t *testing.T) {
+	proc := `
+recipe: mlx-mac
+model: qwen4
+capabilities: { context: 8192, slots: 1 }
+requires: { gpu_count: 1, backend: apple, ram_gb: 4 }
+lifecycle:
+  driver: process
+  command: ["/opt/homebrew/bin/llama-server", "--port", "${PORT}"]
+  health_url: "http://127.0.0.1:${PORT}/health"
+telemetry: { adapter: llamacpp, url: "http://127.0.0.1:${PORT}/metrics" }
+protocol: { adapter: llm-api, upstream: "http://127.0.0.1:${PORT}" }
+`
+	r, err := ParseRecipe([]byte(proc))
+	if err != nil {
+		t.Fatalf("process recipe: %v", err)
+	}
+	if r.Lifecycle.Driver != DriverProcess || r.Lifecycle.Unit != "" {
+		t.Errorf("lifecycle = %+v", r.Lifecycle)
+	}
+	if r.Requires.Backend != BackendMetal {
+		t.Errorf("backend = %q, want %q (apple normalized)", r.Requires.Backend, BackendMetal)
+	}
+
+	metal := strings.Replace(proc, "backend: apple", "backend: Metal", 1)
+	if r, err := ParseRecipe([]byte(metal)); err != nil || r.Requires.Backend != BackendMetal {
+		t.Errorf("metal recipe: backend %q err %v", r.Requires.Backend, err)
+	}
+	rocm := strings.Replace(proc, "backend: apple", "backend: rocm", 1)
+	if r, err := ParseRecipe([]byte(rocm)); err != nil || r.Requires.Backend != "rocm" {
+		t.Errorf("rocm recipe: backend %q err %v", r.Requires.Backend, err)
+	}
+
+	noCmd := strings.Replace(proc, `  command: ["/opt/homebrew/bin/llama-server", "--port", "${PORT}"]`+"\n", "", 1)
+	if _, err := ParseRecipe([]byte(noCmd)); err == nil || !strings.Contains(err.Error(), "lifecycle.command is required for driver process") {
+		t.Errorf("process without command: err = %v", err)
+	}
+	// process does not need a unit; a stray unit is tolerated (ignored).
+	withUnit := strings.Replace(proc, "  driver: process", "  driver: process\n  unit: ignored.service", 1)
+	if _, err := ParseRecipe([]byte(withUnit)); err != nil {
+		t.Errorf("process with unit: %v", err)
+	}
+	cpuProc := strings.Replace(proc, "gpu_count: 1, backend: apple", "backend: cpu", 1)
+	if _, err := ParseRecipe([]byte(cpuProc)); err != nil {
+		t.Errorf("cpu process recipe: %v", err)
+	}
+	bad := strings.Replace(proc, "driver: process", "driver: proc", 1)
+	if _, err := ParseRecipe([]byte(bad)); err == nil || !strings.Contains(err.Error(), "process") {
+		t.Errorf("bad driver error should list process: %v", err)
+	}
+}
+
+func TestNormalizeBackend(t *testing.T) {
+	for in, want := range map[string]string{
+		"apple": "metal", "APPLE": "metal", "metal": "metal", "Metal": "metal",
+		"rocm": "rocm", "cuda": "cuda", "": "", "cpu": "cpu",
+	} {
+		if got := NormalizeBackend(in); got != want {
+			t.Errorf("NormalizeBackend(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestLoadRecipesDir(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, body string) {

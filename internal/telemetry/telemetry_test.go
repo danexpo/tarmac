@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -573,4 +574,228 @@ func eventually(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("condition not met in time")
+}
+
+// openAIBackend mimics vLLM / SGLang / Ollama: /health works, llama.cpp-only
+// endpoints are missing. slotsCode/metricsCode set the answer for those paths.
+type openAIBackend struct {
+	srv         *httptest.Server
+	slotsCode   atomic.Int64
+	metricsCode atomic.Int64
+	slotsHit    atomic.Int64
+	metricsHit  atomic.Int64
+}
+
+func newOpenAIBackend(t *testing.T, metrics string) *openAIBackend {
+	b := &openAIBackend{}
+	b.slotsCode.Store(http.StatusNotFound)
+	b.metricsCode.Store(http.StatusOK)
+	b.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.Write([]byte(`{"status":"ok"}`))
+		case "/slots":
+			b.slotsHit.Add(1)
+			code := int(b.slotsCode.Load())
+			if code == http.StatusOK {
+				w.Write([]byte(llamaSlots))
+				return
+			}
+			http.Error(w, `{"detail":"Not Found"}`, code)
+		case "/metrics":
+			b.metricsHit.Add(1)
+			code := int(b.metricsCode.Load())
+			if code == http.StatusOK {
+				w.Write([]byte(metrics))
+				return
+			}
+			http.Error(w, `{"detail":"Method Not Allowed"}`, code)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(b.srv.Close)
+	return b
+}
+
+type errLog struct {
+	mu   sync.Mutex
+	errs []error
+}
+
+func (l *errLog) add(_ string, err error) { l.mu.Lock(); l.errs = append(l.errs, err); l.mu.Unlock() }
+func (l *errLog) snapshot() []error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]error(nil), l.errs...)
+}
+
+func TestSlotsNotFoundStaysHealthyAndBacksOff(t *testing.T) {
+	b := newOpenAIBackend(t, llamaProm1)
+	var log errLog
+	target := ExternalTarget{
+		ID: "pc/sglang", HealthURL: b.srv.URL + "/health", MetricsURL: b.srv.URL + "/metrics",
+		SlotsURL: b.srv.URL + "/slots", Adapter: AdapterLlamaCpp,
+	}
+	p := NewPoller(PollerConfig{OnError: log.add}, []ExternalTarget{target})
+	clock := time.Now()
+	p.now = func() time.Time { return clock }
+	probe := func() {
+		clock = clock.Add(time.Second)
+		p.probe(context.Background(), p.targets[target.ID])
+	}
+
+	for i := 0; i < 6; i++ {
+		probe()
+		h, s, _ := p.Status(target.ID)
+		if h != types.NodeHealthy || !s.Healthy || s.SlotsBusy != 2 {
+			t.Fatalf("tick %d: %s %+v", i, h, s)
+		}
+	}
+	if n := b.slotsHit.Load(); n != 1 {
+		t.Fatalf("/slots hit %d times, want 1 then backed off", n)
+	}
+	if n := b.metricsHit.Load(); n != 6 {
+		t.Fatalf("/metrics hit %d times, want every tick", n)
+	}
+	errs := log.snapshot()
+	if len(errs) != 1 || !errors.Is(errs[0], ErrEndpointUnsupported) {
+		t.Fatalf("errors = %v, want one ErrEndpointUnsupported notice", errs)
+	}
+	var se *HTTPStatusError
+	if !errors.As(errs[0], &se) || se.StatusCode != http.StatusNotFound {
+		t.Fatalf("notice should wrap the HTTP 404: %v", errs[0])
+	}
+
+	// Same definition re-applied: still backed off.
+	p.UpdateTargets([]ExternalTarget{target})
+	probe()
+	if n := b.slotsHit.Load(); n != 1 {
+		t.Fatalf("unchanged target re-probed /slots (%d hits)", n)
+	}
+
+	// Redefined target (e.g. engine restarted with --slots): probe again.
+	b.slotsCode.Store(http.StatusOK)
+	target.BearerToken = "rotated"
+	p.UpdateTargets([]ExternalTarget{target})
+	probe()
+	probe()
+	if n := b.slotsHit.Load(); n != 3 {
+		t.Fatalf("/slots hits after redefinition = %d, want 3", n)
+	}
+	if len(log.snapshot()) != 1 {
+		t.Fatalf("new errors after redefinition: %v", log.snapshot())
+	}
+}
+
+func TestSlotsMissingVariants(t *testing.T) {
+	for _, code := range []int{http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+		b := newOpenAIBackend(t, llamaProm1)
+		b.slotsCode.Store(int64(code))
+		var log errLog
+		p := NewPoller(PollerConfig{OnError: log.add}, []ExternalTarget{{
+			ID: "x", HealthURL: b.srv.URL + "/health", MetricsURL: b.srv.URL + "/metrics",
+			SlotsURL: b.srv.URL + "/slots", Adapter: AdapterLlamaCpp,
+		}})
+		for i := 0; i < 3; i++ {
+			p.probe(context.Background(), p.targets["x"])
+		}
+		if h, _, _ := p.Status("x"); h != types.NodeHealthy {
+			t.Fatalf("HTTP %d: health %s", code, h)
+		}
+		if n := b.slotsHit.Load(); n != 1 {
+			t.Fatalf("HTTP %d: /slots hit %d times", code, n)
+		}
+		if errs := log.snapshot(); len(errs) != 1 || !errors.Is(errs[0], ErrEndpointUnsupported) {
+			t.Fatalf("HTTP %d: errors %v", code, errs)
+		}
+	}
+}
+
+// A transient server error is not "unsupported": keep probing and reporting.
+func TestSlotsTransientErrorKeepsProbing(t *testing.T) {
+	b := newOpenAIBackend(t, llamaProm1)
+	b.slotsCode.Store(http.StatusServiceUnavailable)
+	var log errLog
+	p := NewPoller(PollerConfig{OnError: log.add}, []ExternalTarget{{
+		ID: "x", HealthURL: b.srv.URL + "/health", MetricsURL: b.srv.URL + "/metrics",
+		SlotsURL: b.srv.URL + "/slots", Adapter: AdapterLlamaCpp,
+	}})
+	for i := 0; i < 3; i++ {
+		p.probe(context.Background(), p.targets["x"])
+	}
+	if h, _, _ := p.Status("x"); h != types.NodeHealthy {
+		t.Fatalf("health %s", h)
+	}
+	if n := b.slotsHit.Load(); n != 3 {
+		t.Fatalf("/slots hit %d times, want 3", n)
+	}
+	errs := log.snapshot()
+	if len(errs) != 3 || errors.Is(errs[0], ErrEndpointUnsupported) {
+		t.Fatalf("errors = %v", errs)
+	}
+}
+
+// vLLM-style: /health fine, metrics endpoint answers 405 -> healthy, one
+// notice, then health-only polling. Without a health URL a 404 on metrics is
+// still a liveness failure.
+func TestPollerMetricsUnsupportedWithHealthyBackend(t *testing.T) {
+	b := newOpenAIBackend(t, fnflIdle)
+	b.metricsCode.Store(http.StatusMethodNotAllowed)
+	var log errLog
+	p := NewPoller(PollerConfig{OnError: log.add}, []ExternalTarget{
+		{ID: "vllm", HealthURL: b.srv.URL + "/health", MetricsURL: b.srv.URL + "/metrics", Adapter: AdapterJSONMetrics},
+	})
+	for i := 0; i < 5; i++ {
+		p.probe(context.Background(), p.targets["vllm"])
+		if h, s, _ := p.Status("vllm"); h != types.NodeHealthy || !s.Healthy || s.State != StateIdle {
+			t.Fatalf("tick %d: %s %+v", i, h, s)
+		}
+	}
+	if n := b.metricsHit.Load(); n != 1 {
+		t.Fatalf("/metrics hit %d times, want 1", n)
+	}
+	if errs := log.snapshot(); len(errs) != 1 || !errors.Is(errs[0], ErrEndpointUnsupported) {
+		t.Fatalf("errors = %v", errs)
+	}
+
+	b2 := newOpenAIBackend(t, fnflIdle)
+	b2.metricsCode.Store(http.StatusNotFound)
+	p2 := NewPoller(PollerConfig{}, []ExternalTarget{
+		{ID: "no-health", MetricsURL: b2.srv.URL + "/metrics", Adapter: AdapterJSONMetrics},
+	})
+	for i := 0; i < 3; i++ {
+		p2.probe(context.Background(), p2.targets["no-health"])
+	}
+	if h, _, _ := p2.Status("no-health"); h != types.NodeOffline {
+		t.Fatalf("metrics-only 404 target: %s", h)
+	}
+	if n := b2.metricsHit.Load(); n != 3 {
+		t.Fatalf("metrics-only target must keep probing for liveness: %d hits", n)
+	}
+}
+
+// Background loop: a 404 /slots backend never accumulates /slots traffic.
+func TestPollerSlotsBackoffLiveLoop(t *testing.T) {
+	b := newOpenAIBackend(t, llamaProm1)
+	var log errLog
+	p := NewPoller(PollerConfig{Interval: 5 * time.Millisecond, OnError: log.add}, []ExternalTarget{{
+		ID: "ollama", HealthURL: b.srv.URL + "/health", MetricsURL: b.srv.URL + "/metrics",
+		SlotsURL: b.srv.URL + "/slots", Adapter: AdapterLlamaCpp,
+	}})
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	eventually(t, func() bool { return b.metricsHit.Load() >= 10 })
+	p.Stop()
+	if n := b.slotsHit.Load(); n != 1 {
+		t.Fatalf("/slots hit %d times over %d ticks", n, b.metricsHit.Load())
+	}
+	if h, _, _ := p.Status("ollama"); h != types.NodeHealthy {
+		t.Fatalf("health %s", h)
+	}
+	if errs := log.snapshot(); len(errs) != 1 {
+		t.Fatalf("errors = %v", errs)
+	}
 }

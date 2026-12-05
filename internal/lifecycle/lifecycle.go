@@ -9,6 +9,12 @@
 //   - systemd-unit: `systemctl --user start <unit>` for an existing unit. A unit
 //     written "system:<name>" uses the system manager instead of --user.
 //     Recipe env cannot be passed to an existing unit and is ignored.
+//   - process: the agent spawns the recipe command directly (no systemd) in a
+//     new process group, on Linux, macOS or Windows. The Handle records the
+//     PID and its start-time signature, so ReAdopt after an agent restart
+//     never adopts (or kills) an unrelated process that reused the PID. Stop
+//     sends SIGTERM to the group (CTRL_BREAK on Windows), waits up to
+//     Manager.StopTimeout, then SIGKILLs the group.
 //   - external: the engine is managed elsewhere; the agent only polls health.
 //
 // ${PORT} and ${GPU_INDICES} (comma-joined backend device indices) are
@@ -34,6 +40,7 @@ const (
 	DriverSystemdScope = "systemd-scope"
 	DriverSystemdUnit  = "systemd-unit"
 	DriverExternal     = "external"
+	DriverProcess      = "process"
 )
 
 // Defaults for Manager fields left at zero.
@@ -67,6 +74,10 @@ type Handle struct {
 	HealthURL    string    `json:"health_url,omitempty"`
 	TelemetryURL string    `json:"telemetry_url,omitempty"`
 	PID          int       `json:"pid,omitempty"`
+	// PIDStart is the process start-time signature (process driver), checked
+	// before PID is trusted again.
+	PIDStart     string `json:"pid_start,omitempty"`
+	StopTimeoutS int    `json:"stop_timeout_s,omitempty"`
 }
 
 // StartSpec asks the Manager to start one instance of a recipe.
@@ -91,7 +102,11 @@ type Manager struct {
 	HealthClient  *http.Client  // default: 3s timeout client
 	SystemdRun    string        // default "systemd-run"
 	Systemctl     string        // default "systemctl"
-	Now           func() time.Time
+	StopTimeout   time.Duration // process driver: SIGTERM -> SIGKILL grace; default 10s
+	// Procs inspects and signals process-driver engines. Default: the Runner
+	// when it implements ProcessOps, else OSProcesses.
+	Procs ProcessOps
+	Now   func() time.Time
 }
 
 // NewManager returns a Manager with defaults and the given runner (nil = ExecRunner).
@@ -243,6 +258,8 @@ func engineEnv(r types.RecipeSpec, gpuIndices []int) map[string]string {
 		setDefault("GGML_VK_VISIBLE_DEVICES", joined)
 	case "sycl":
 		setDefault("ONEAPI_DEVICE_SELECTOR", "level_zero:"+joined)
+	case "metal", "apple":
+		// Apple Silicon has one unified-memory GPU and no visibility variable.
 	}
 	return env
 }
@@ -277,6 +294,7 @@ func (m *Manager) Start(ctx context.Context, spec StartSpec) (Handle, error) {
 		UpstreamURL:  r.Protocol.Upstream,
 		HealthURL:    r.Lifecycle.HealthURL,
 		TelemetryURL: r.Telemetry.URL,
+		StopTimeoutS: r.Lifecycle.StopTimeoutS,
 	}
 	timeout := m.HealthTimeout
 	if r.Lifecycle.HealthTimeoutS > 0 {
@@ -291,6 +309,8 @@ func (m *Manager) Start(ctx context.Context, spec StartSpec) (Handle, error) {
 		return m.startScope(ctx, h, r, spec.GPUIndices, client, timeout)
 	case DriverSystemdUnit:
 		return m.startUnit(ctx, h, r, client, timeout)
+	case DriverProcess:
+		return m.startProcess(ctx, h, r, spec.GPUIndices, client, timeout)
 	case DriverExternal:
 		if err := m.waitHealthy(ctx, h.HealthURL, client, timeout, nil); err != nil {
 			return Handle{}, fmt.Errorf("lifecycle: external %s: %w", r.Name, err)
@@ -477,9 +497,13 @@ func (m *Manager) unitActive(ctx context.Context, unit string, system bool) bool
 	return false
 }
 
-// UnitActive reports whether h's systemd unit is running. External handles
-// have no unit and always report true.
+// UnitActive reports whether h's systemd unit is running, or for the process
+// driver whether its engine process is alive with the recorded start-time
+// signature. External handles have no unit and always report true.
 func (m *Manager) UnitActive(ctx context.Context, h Handle) bool {
+	if h.Driver == DriverProcess {
+		return m.processRunning(h)
+	}
 	if h.Driver == DriverExternal || h.UnitName == "" {
 		return true
 	}
@@ -498,8 +522,9 @@ func (m *Manager) stopUnit(ctx context.Context, unit string, system bool) error 
 	return nil
 }
 
-// Stop stops the instance. A unit that is already gone is not an error.
-// External engines are left alone.
+// Stop stops the instance. A unit or process that is already gone is not an
+// error, and neither is a PID that now belongs to another process (it is left
+// alone). External engines are left alone.
 func (m *Manager) Stop(ctx context.Context, h Handle) error {
 	switch h.Driver {
 	case DriverSystemdScope, DriverSystemdUnit:
@@ -507,6 +532,11 @@ func (m *Manager) Stop(ctx context.Context, h Handle) error {
 			return fmt.Errorf("lifecycle: stop %s: handle has no unit", h.InstanceID)
 		}
 		return m.stopUnit(ctx, h.UnitName, h.SystemUnit)
+	case DriverProcess:
+		if h.PID <= 0 {
+			return fmt.Errorf("lifecycle: stop %s: handle has no pid", h.InstanceID)
+		}
+		return m.stopProcessGroupWithTimeout(ctx, h.PID, h.PIDStart, m.stopTimeoutFor(h.StopTimeoutS))
 	case DriverExternal:
 		return nil
 	default:
@@ -514,8 +544,8 @@ func (m *Manager) Stop(ctx context.Context, h Handle) error {
 	}
 }
 
-// IsAlive reports whether the instance's unit is running (systemd drivers) and
-// its health URL, if any, answers 200.
+// IsAlive reports whether the instance's unit (systemd drivers) or process
+// (process driver) is running and its health URL, if any, answers 200.
 func (m *Manager) IsAlive(ctx context.Context, h Handle) bool {
 	if !m.UnitActive(ctx, h) {
 		return false

@@ -1,6 +1,8 @@
 // Package hwprobe reads node hardware state for the tarmac agent: host RAM and
-// load from /proc, AMD GPUs from DRM sysfs (mapped to ROCm device indices via
-// the KFD topology), and NVIDIA GPUs from nvidia-smi.
+// load (from /proc on Linux, sysctl + vm_stat on macOS, GlobalMemoryStatusEx
+// on Windows), AMD and Intel GPUs from DRM sysfs (Linux; AMD mapped to ROCm
+// device indices via the KFD topology), NVIDIA GPUs from nvidia-smi (Linux and
+// Windows), and the Apple Silicon unified-memory GPU (macOS).
 //
 // Every GPU is keyed by its stable PCI bus address ("0000:0f:00.0"), never by
 // DRM card number: card0 is not necessarily ROCm device 0.
@@ -13,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -60,56 +61,14 @@ func (c ProbeConfig) withDefaults() ProbeConfig {
 	return c
 }
 
-// ProbeHost reads RAM from <ProcRoot>/meminfo and the 1-minute load average
-// from <ProcRoot>/loadavg.
-func ProbeHost(cfg ProbeConfig) (types.HostState, error) {
-	cfg = cfg.withDefaults()
-	hs := types.HostState{RAMHeadroomGB: cfg.RAMHeadroomGB, CPUCores: runtime.NumCPU()}
-
-	raw, err := os.ReadFile(filepath.Join(cfg.ProcRoot, "meminfo"))
-	if err != nil {
-		return hs, fmt.Errorf("hwprobe: read meminfo: %w", err)
-	}
-	var haveTotal, haveAvail bool
-	for _, line := range strings.Split(string(raw), "\n") {
-		key, rest, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		fields := strings.Fields(rest)
-		if len(fields) == 0 {
-			continue
-		}
-		kb, err := strconv.ParseFloat(fields[0], 64)
-		if err != nil {
-			continue
-		}
-		switch key {
-		case "MemTotal":
-			hs.RAMTotalGB, haveTotal = kb/(1024*1024), true
-		case "MemAvailable":
-			hs.RAMAvailGB, haveAvail = kb/(1024*1024), true
-		}
-	}
-	if !haveTotal || !haveAvail {
-		return hs, fmt.Errorf("hwprobe: meminfo lacks MemTotal/MemAvailable")
-	}
-
-	raw, err = os.ReadFile(filepath.Join(cfg.ProcRoot, "loadavg"))
-	if err != nil {
-		return hs, fmt.Errorf("hwprobe: read loadavg: %w", err)
-	}
-	fields := strings.Fields(string(raw))
-	if len(fields) == 0 {
-		return hs, fmt.Errorf("hwprobe: empty loadavg")
-	}
-	if hs.Load1m, err = strconv.ParseFloat(fields[0], 64); err != nil {
-		return hs, fmt.Errorf("hwprobe: parse loadavg %q: %w", fields[0], err)
-	}
-	return hs, nil
+// sysfsAbsent reports whether the sysfs GPU probes have nothing to read: a
+// non-Linux host with no explicit (test) SysfsRoot.
+func sysfsAbsent(cfg ProbeConfig) bool {
+	return runtime.GOOS != "linux" && cfg.SysfsRoot == ""
 }
 
-// ProbeAllGPUs combines AMD and NVIDIA probes, sorted by PCI address. A vendor
+// ProbeAllGPUs combines the AMD, NVIDIA, Intel and Apple probes, sorted by
+// PCI address. A vendor
 // with no devices is skipped silently. Other failures are returned joined,
 // together with whatever GPUs the working probes found.
 func ProbeAllGPUs(ctx context.Context, cfg ProbeConfig) ([]types.GPUState, error) {
@@ -134,6 +93,12 @@ func ProbeAllGPUs(ctx context.Context, cfg ProbeConfig) ([]types.GPUState, error
 	}
 	all = append(all, intel...)
 
+	apple, err := ProbeAppleGPU(ctx, cfg)
+	if err != nil && !errors.Is(err, ErrVendorAbsent) {
+		errs = append(errs, err)
+	}
+	all = append(all, apple...)
+
 	sort.SliceStable(all, func(i, j int) bool { return all[i].PCIAddr < all[j].PCIAddr })
 	return all, errors.Join(errs...)
 }
@@ -155,7 +120,15 @@ func ApplyForeignBusy(gpus []types.GPUState, managedPCI map[string]bool, thresho
 			continue
 		}
 		out[i].VRAMUnmanagedGB = out[i].VRAMUsedGB
-		out[i].ForeignBusy = out[i].VRAMUsedGB >= thresholdGB
+		limit := thresholdGB
+		if out[i].Backend == "metal" && out[i].VRAMTotalGB > 0 {
+			// Apple Silicon unified memory always carries macOS WindowServer/app GPU allocations;
+			// only flag foreign_busy when unmanaged GPU use exceeds 35% of the wired Metal budget.
+			if metalLimit := out[i].VRAMTotalGB * 0.35; metalLimit > limit {
+				limit = metalLimit
+			}
+		}
+		out[i].ForeignBusy = out[i].VRAMUsedGB >= limit
 	}
 	return out
 }

@@ -161,7 +161,7 @@ type RecipePriors struct {
 
 // LifecycleSpec configures how the node agent starts/stops a recipe.
 type LifecycleSpec struct {
-	Driver         string            `yaml:"driver" json:"driver"` // systemd-scope | systemd-unit | external
+	Driver         string            `yaml:"driver" json:"driver"` // systemd-scope | systemd-unit | process | external
 	Command        []string          `yaml:"command,omitempty" json:"command,omitempty"`
 	Unit           string            `yaml:"unit,omitempty" json:"unit,omitempty"`
 	Env            map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
@@ -169,6 +169,7 @@ type LifecycleSpec struct {
 	StartupRetries int               `yaml:"startup_retries,omitempty" json:"startup_retries,omitempty"`
 	HealthURL      string            `yaml:"health_url,omitempty" json:"health_url,omitempty"`
 	HealthTimeoutS int               `yaml:"health_timeout_s,omitempty" json:"health_timeout_s,omitempty"`
+	StopTimeoutS   int               `yaml:"stop_timeout_s,omitempty" json:"stop_timeout_s,omitempty"`
 	TTLS           *int              `yaml:"ttl_s,omitempty" json:"ttl_s,omitempty"`
 }
 

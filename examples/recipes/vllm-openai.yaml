@@ -1,0 +1,63 @@
+# Example: vLLM (OpenAI-compatible server) started on demand by the node agent.
+#
+# vLLM exposes /health and OpenAI routes but no llama.cpp /slots, and its
+# /metrics uses vLLM's own Prometheus names, so telemetry is proxy-only:
+# liveness comes from health_url and speeds come from the coordinator's own
+# per-request timing. (If a llamacpp adapter is pointed at vLLM by mistake,
+# the poller notes the missing /slots once and stops probing it.)
+#
+# Tarmac forwards the client's "model" field unchanged, so --served-model-name
+# must match the logical model ID in coordinator.yaml.
+# The agent sets CUDA_VISIBLE_DEVICES to the cards it assigns.
+recipe: qwen4-vllm
+model: qwen4
+capabilities:
+  context: 65536
+  max_pool_context: 262144
+  vision: false
+  tools: true
+  slots: 4
+  interactive_reserved_slots: 1
+requires:
+  gpu_count: 2
+  backend: cuda
+  min_free_vram_gb: 30
+  ram_gb: 24
+priors:
+  cold_load_s: 90
+  prefill_tps: 5000
+  decode_tps: 120
+lifecycle:
+  driver: systemd-scope
+  command:
+    - "/opt/vllm/.venv/bin/vllm"
+    - "serve"
+    - "/srv/models/qwen4-35b-a3b-awq"
+    - "--served-model-name"
+    - "qwen4"
+    - "--host"
+    - "127.0.0.1"
+    - "--port"
+    - "${PORT}"
+    - "--tensor-parallel-size"
+    - "2"
+    - "--max-model-len"
+    - "65536"
+    - "--max-num-seqs"
+    - "4"
+    - "--gpu-memory-utilization"
+    - "0.92"
+    - "--enable-auto-tool-choice"
+    - "--tool-call-parser"
+    - "hermes"
+  env:
+    VLLM_NO_USAGE_STATS: "1"
+  systemd_props: ["MemoryMax=32G", "MemorySwapMax=0"]
+  startup_retries: 1
+  health_url: "http://127.0.0.1:${PORT}/health"
+  health_timeout_s: 300
+telemetry:
+  adapter: proxy-only
+protocol:
+  adapter: llm-api
+  upstream: "http://127.0.0.1:${PORT}"

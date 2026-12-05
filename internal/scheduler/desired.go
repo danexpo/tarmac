@@ -125,6 +125,44 @@ func (e *Engine) removeDesiredInstanceLocked(nodeID, instID string) {
 	}
 }
 
+// UnloadInstance removes a single idle managed instance from a node's desired
+// state without affecting other instances sharing the node or its GPUs.
+func (e *Engine) UnloadInstance(nodeID, instID string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	n, ok := e.state.Nodes[nodeID]
+	if !ok {
+		return fmt.Errorf("unknown node %q", nodeID)
+	}
+	inst, ok := n.Instances[instID]
+	if !ok || inst.Status == types.InstanceFailed {
+		return fmt.Errorf("instance %q is not loaded on node %q", instID, nodeID)
+	}
+	if inst.InFlight > 0 {
+		return fmt.Errorf("busy (%d in flight)", inst.InFlight)
+	}
+	if rec, hasRec := n.AvailableRecipes[inst.Recipe]; hasRec && rec.Lifecycle.Driver == "external" {
+		return fmt.Errorf("external backend; stop it on the node")
+	}
+	if len(inst.AllocatedGPUs) == 0 {
+		nd := e.desired[nodeID]
+		if nd == nil {
+			return fmt.Errorf("no GPU binding (external backend; stop it on the node)")
+		}
+		if _, managed := nd.instances[instID]; !managed {
+			return fmt.Errorf("no GPU binding (external backend; stop it on the node)")
+		}
+	}
+
+	delete(n.Instances, instID)
+	if nd := e.ensureNodeDesiredLocked(nodeID); nd != nil {
+		delete(nd.instances, instID)
+		e.bumpDesiredLocked(nodeID)
+	}
+	return nil
+}
+
 func (e *Engine) desiredSnapshotLocked(nodeID string) types.DesiredState {
 	nd := e.ensureNodeDesiredLocked(nodeID)
 	insts := make([]types.DesiredInstance, 0, len(nd.instances))

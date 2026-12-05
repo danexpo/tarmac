@@ -3,6 +3,8 @@ package lifecycle
 import (
 	"context"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +17,9 @@ type FakeProc struct {
 	// it until its unit is stopped (exit 143, SIGTERM).
 	ExitAfter time.Duration
 	ExitCode  int
+	// IgnoreTerm makes a process-driver process survive the graceful stop
+	// signal, so only the forced kill (exit 137) ends it.
+	IgnoreTerm bool
 }
 
 // FakeCall records one command the fake received.
@@ -28,6 +33,10 @@ type FakeCall struct {
 // --scope and systemctl closely enough for agent tests: scopes are active
 // while their process runs, `systemctl stop` kills the process, exit 5 for
 // units that are not loaded, is-active prints the state.
+//
+// It also runs process-driver commands (no --unit=; keyed by the LogNameEnv
+// value) and implements ProcessOps for them, so a Manager using it never
+// touches real PIDs.
 type FakeSystemd struct {
 	// OnStart scripts the process for each systemd-run; attempt counts from 1
 	// per unit. Nil runs every process until stopped.
@@ -41,13 +50,23 @@ type FakeSystemd struct {
 	procs    map[string]chan int // running scope process: send exit code to kill
 	attempts map[string]int
 	nextPID  int
+	pids     map[int]fakePID // process-driver processes by PID
 }
 
-var _ CmdRunner = (*FakeSystemd)(nil)
+type fakePID struct {
+	unit       string
+	kill       chan int
+	ignoreTerm bool
+}
+
+var (
+	_ CmdRunner  = (*FakeSystemd)(nil)
+	_ ProcessOps = (*FakeSystemd)(nil)
+)
 
 // NewFakeSystemd returns an empty fake.
 func NewFakeSystemd() *FakeSystemd {
-	return &FakeSystemd{active: map[string]bool{}, procs: map[string]chan int{}, attempts: map[string]int{}, nextPID: 4000}
+	return &FakeSystemd{active: map[string]bool{}, procs: map[string]chan int{}, attempts: map[string]int{}, nextPID: 4000, pids: map[int]fakePID{}}
 }
 
 // SetActive marks a unit running or not (e.g. a scope that survived an agent restart).
@@ -136,19 +155,35 @@ func (f *FakeSystemd) Run(ctx context.Context, name string, args []string, env m
 	return nil, nil, 0, nil
 }
 
-// StartBackground implements CmdRunner for systemd-run --scope.
+// StartBackground implements CmdRunner for systemd-run --scope, and for a
+// directly spawned process-driver command (name + args, no --unit=).
 func (f *FakeSystemd) StartBackground(name string, args []string, env map[string]string) (int, func() (int, error), error) {
 	f.mu.Lock()
 	f.record(name, args, env)
 	unit := ""
 	var cmd []string
-	for i, a := range args {
-		if u, ok := strings.CutPrefix(a, "--unit="); ok {
-			unit = u
-		}
-		if a == "--" {
-			cmd = append([]string(nil), args[i+1:]...)
+	direct := true
+	for _, a := range args {
+		if strings.HasPrefix(a, "--unit=") {
+			direct = false
 			break
+		}
+	}
+	if direct {
+		unit = env[LogNameEnv]
+		if unit == "" {
+			unit = "proc-" + name
+		}
+		cmd = append([]string{name}, args...)
+	} else {
+		for i, a := range args {
+			if u, ok := strings.CutPrefix(a, "--unit="); ok {
+				unit = u
+			}
+			if a == "--" {
+				cmd = append([]string(nil), args[i+1:]...)
+				break
+			}
 		}
 	}
 	if unit == "" {
@@ -173,6 +208,11 @@ func (f *FakeSystemd) StartBackground(name string, args []string, env map[string
 	if onStart != nil {
 		proc = onStart(unit, attempt, cmd, env)
 	}
+	if direct {
+		f.mu.Lock()
+		f.pids[pid] = fakePID{unit: unit, kill: kill, ignoreTerm: proc.IgnoreTerm}
+		f.mu.Unlock()
+	}
 	done := make(chan int, 1)
 	go func() {
 		var code int
@@ -190,6 +230,9 @@ func (f *FakeSystemd) StartBackground(name string, args []string, env map[string
 			delete(f.procs, unit)
 			f.active[unit] = false // --collect: the empty scope goes away
 		}
+		if p, ok := f.pids[pid]; ok && p.kill == kill {
+			delete(f.pids, pid)
+		}
 		f.mu.Unlock()
 		done <- code
 	}()
@@ -200,3 +243,47 @@ func (f *FakeSystemd) StartBackground(name string, args []string, env map[string
 		return code, nil
 	}, nil
 }
+
+// Identity implements ProcessOps for process-driver PIDs the fake started.
+func (f *FakeSystemd) Identity(pid int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.pids[pid]; !ok {
+		return "", os.ErrProcessDone
+	}
+	return "fake:" + strconv.Itoa(pid), nil
+}
+
+// SignalGroup implements ProcessOps: graceful ends the process with 143
+// unless it was started with IgnoreTerm; force ends it with 137.
+func (f *FakeSystemd) SignalGroup(pid int, force bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.pids[pid]
+	if !ok || (!force && p.ignoreTerm) {
+		return nil
+	}
+	delete(f.pids, pid)
+	if f.procs[p.unit] == p.kill {
+		delete(f.procs, p.unit)
+		f.active[p.unit] = false
+	}
+	code := 143
+	if force {
+		code = 137
+	}
+	select {
+	case p.kill <- code:
+	default:
+	}
+	return nil
+}
+
+// GroupAlive implements ProcessOps.
+func (f *FakeSystemd) GroupAlive(pid int) bool {
+	_, err := f.Identity(pid)
+	return err == nil
+}
+
+// PIDAlive reports whether a process-driver PID started by the fake runs.
+func (f *FakeSystemd) PIDAlive(pid int) bool { return f.GroupAlive(pid) }

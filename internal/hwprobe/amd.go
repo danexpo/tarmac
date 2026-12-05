@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,12 +18,16 @@ var (
 	pciAddrRe = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
 )
 
-// ProbeAMDGPU reads every amdgpu card under <SysfsRoot>/class/drm. Cards
+// ProbeAMDGPU reads every amdgpu card under <SysfsRoot>/class/drm (Linux; on
+// other OSes it returns ErrVendorAbsent unless SysfsRoot is set). Cards
 // without mem_info_vram_total (connectors, non-amdgpu devices) are skipped.
 // BackendIndex is the ROCm device index (ROCR_VISIBLE_DEVICES) from the KFD
 // topology, or the card's rank in PCI order when KFD is absent; -1 when KFD
 // is present but has no node for the card.
 func ProbeAMDGPU(cfg ProbeConfig) ([]types.GPUState, error) {
+	if sysfsAbsent(cfg) {
+		return nil, fmt.Errorf("%w: no DRM sysfs on %s", ErrVendorAbsent, runtime.GOOS)
+	}
 	cfg = cfg.withDefaults()
 	drmDir := filepath.Join(cfg.SysfsRoot, "class", "drm")
 	entries, err := os.ReadDir(drmDir)

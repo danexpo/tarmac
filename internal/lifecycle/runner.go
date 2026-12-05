@@ -9,8 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 )
+
+// LogNameEnv, when present in a StartBackground env, names the log file for a
+// command that has no --unit= argument (the process driver). ExecRunner strips
+// it from the child's environment.
+const LogNameEnv = "TARMAC_LOG_NAME"
 
 // CmdRunner runs the systemd tools. env holds extra variables layered over the
 // runner's own environment. Run reports a non-zero exit through exitCode, and
@@ -25,7 +29,8 @@ type CmdRunner interface {
 // ExecRunner is the os/exec CmdRunner.
 type ExecRunner struct {
 	// LogDir, when set, receives each background process's stdout+stderr in
-	// <LogDir>/<unit>.log (unit taken from a --unit= argument). Otherwise the
+	// <LogDir>/<name>.log, where name is the --unit= argument, else the
+	// LogNameEnv value, else the command's base name. Otherwise the
 	// process inherits the agent's stdout/stderr. Files, not pipes, so engines
 	// keep running when the agent restarts.
 	LogDir string
@@ -36,9 +41,27 @@ var _ CmdRunner = ExecRunner{}
 func mergeEnv(extra map[string]string) []string {
 	env := os.Environ()
 	for k, v := range extra {
+		if k == LogNameEnv {
+			continue
+		}
 		env = append(env, k+"="+v)
 	}
 	return env
+}
+
+// logBaseName picks the log file name for a background command.
+func logBaseName(name string, args []string, env map[string]string) string {
+	for _, a := range args {
+		if u, ok := strings.CutPrefix(a, "--unit="); ok && u != "" {
+			return sanitizeUnitPart(u)
+		}
+	}
+	if n := env[LogNameEnv]; n != "" {
+		return sanitizeUnitPart(n)
+	}
+	// Both separators, so a Windows path names its log the same on any OS.
+	base := name[strings.LastIndexAny(name, `/\`)+1:]
+	return sanitizeUnitPart(strings.TrimSuffix(base, ".exe"))
 }
 
 // Run implements CmdRunner.
@@ -59,23 +82,18 @@ func (ExecRunner) Run(ctx context.Context, name string, args []string, env map[s
 }
 
 // StartBackground implements CmdRunner. The child gets its own process group
-// so a Ctrl-C or SIGTERM aimed at the agent does not reach it.
+// (a new console process group on Windows) so a Ctrl-C or SIGTERM aimed at the
+// agent does not reach it, and so Stop can signal the whole group.
 func (r ExecRunner) StartBackground(name string, args []string, env map[string]string) (int, func() (int, error), error) {
 	cmd := exec.Command(name, args...)
 	cmd.Env = mergeEnv(env)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setBackgroundAttrs(cmd)
 	var logFile *os.File
 	if r.LogDir != "" {
 		if err := os.MkdirAll(r.LogDir, 0o700); err != nil {
 			return 0, nil, err
 		}
-		base := filepath.Base(name)
-		for _, a := range args {
-			if u, ok := strings.CutPrefix(a, "--unit="); ok {
-				base = u
-				break
-			}
-		}
+		base := logBaseName(name, args, env)
 		f, err := os.OpenFile(filepath.Join(r.LogDir, base+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return 0, nil, err
@@ -111,14 +129,4 @@ func (r ExecRunner) StartBackground(name string, args []string, env map[string]s
 		return code, werr
 	}
 	return cmd.Process.Pid, wait, nil
-}
-
-func exitCode(ps *os.ProcessState) int {
-	if ps == nil {
-		return -1
-	}
-	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		return 128 + int(ws.Signal())
-	}
-	return ps.ExitCode()
 }

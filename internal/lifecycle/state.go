@@ -150,10 +150,12 @@ func (s *StateStore) Update(fn func(*PersistedState)) error {
 }
 
 // ReAdopt is called once at agent start. It keeps every instance and lease
-// whose systemd unit is still active, untouched, so in-flight turns keep
-// running; drops records whose unit is gone (stopping any leftover so a
-// failed scope frees its name); keeps external instances as-is; and saves
-// and returns the result.
+// whose systemd unit is still active (process driver: whose PID is alive with
+// the recorded start-time signature), untouched, so in-flight turns keep
+// running; drops records whose unit or process is gone (stopping any leftover
+// so a failed scope frees its name and orphaned children of a dead process
+// leader release the GPU); keeps external instances as-is; and saves and
+// returns the result.
 func (s *StateStore) ReAdopt(ctx context.Context, mgr *Manager) (PersistedState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

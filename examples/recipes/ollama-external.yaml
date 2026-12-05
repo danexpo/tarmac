@@ -1,0 +1,31 @@
+# Example: Attach to an Ollama server that is already running (driver: external).
+# Tarmac never starts or stops it; it only routes traffic and checks liveness.
+#
+# Ollama has no /health, /slots or llama.cpp /metrics, so telemetry is
+# proxy-only and liveness comes from /api/version.
+#
+# Tarmac forwards the client's "model" field unchanged, so the Ollama tag must
+# equal the logical model ID in coordinator.yaml, e.g.:
+#   ollama cp qwen3:8b qwen-small
+# Ollama's default context is small; raise it to match capabilities.context
+# with OLLAMA_CONTEXT_LENGTH=32768, and OLLAMA_NUM_PARALLEL=2 to match slots.
+recipe: qwen-small-ollama
+model: qwen-small
+capabilities:
+  context: 32768
+  max_pool_context: 65536
+  vision: false
+  tools: true
+  slots: 2
+priors:
+  cold_load_s: 8
+  prefill_tps: 1500
+  decode_tps: 60
+lifecycle:
+  driver: external
+  health_url: "http://127.0.0.1:11434/api/version"
+telemetry:
+  adapter: proxy-only
+protocol:
+  adapter: llm-api
+  upstream: "http://127.0.0.1:11434"
