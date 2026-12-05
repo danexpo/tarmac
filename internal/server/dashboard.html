@@ -6,19 +6,26 @@
 <title>Tarmac</title>
 <style>
   :root {
-    --bg: #0b0f17;
-    --surface: #111826;
-    --surface-2: #161f31;
-    --border: #1f2b40;
-    --text: #e6eef8;
-    --muted: #8494ad;
-    --green: #22c55e;
-    --green-bg: rgba(34, 197, 94, 0.14);
-    --amber: #f59e0b;
-    --amber-bg: rgba(245, 158, 11, 0.15);
-    --sky: #38bdf8;
-    --rose: #fb7185;
-    --rose-bg: rgba(251, 113, 133, 0.15);
+    --bg: #13171F;
+    --surface: #181D26;
+    --surface-2: #1E2530;
+    --border: #2A3442;
+    --border-hi: #374456;
+    --cream: #EDE7DA;
+    --text: #DCE2EA;
+    --muted: #8292A6;
+    --dim: #5B6E84;
+    --hip: #D95B32;
+    --hip-soft: #E5744F;
+    --hip-bg: rgba(217, 91, 50, 0.14);
+    --cuda: #7FA3C4;
+    --cuda-bg: rgba(127, 163, 196, 0.15);
+    --sage: #6EA887;
+    --sage-bg: rgba(110, 168, 135, 0.14);
+    --amber: #D9A04A;
+    --amber-bg: rgba(217, 160, 74, 0.15);
+    --rose: #D96464;
+    --rose-bg: rgba(217, 100, 100, 0.16);
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
   }
@@ -33,44 +40,72 @@
     -webkit-font-smoothing: antialiased;
   }
   .wrap {
-    max-width: 980px;
+    max-width: 1000px;
     margin: 0 auto;
-    padding: 18px 16px 36px;
+    padding: 20px 18px 36px;
   }
   .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
   .muted { color: var(--muted); }
 
-  /* Compact Header + Inline Stats */
+  /* Header (Chinook editorial top rule + emblem) */
   header {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 14px;
+    padding-bottom: 14px;
     margin-bottom: 18px;
+    border-bottom: 1px solid var(--border);
   }
   .brand {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
   }
-  .logo {
-    width: 26px;
-    height: 26px;
-    border-radius: 7px;
-    background: linear-gradient(135deg, #0ea5e9, #22c55e);
-    display: grid;
-    place-items: center;
-    font-weight: 800;
+  .mark {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+  }
+  /* Chinook airflow animation inside the Tarmac emblem, paced by fleet utilization */
+  .flow-line {
+    stroke-dasharray: 28 16;
+    stroke-dashoffset: 0;
+    opacity: 0.92;
+  }
+  .mark.load-idle .flow-line { stroke-dasharray: none; animation: none; }
+  .mark.load-light .flow-line { animation: tarmacFlow 3.4s linear infinite; }
+  .mark.load-med .flow-line { animation: tarmacFlow 1.7s linear infinite; }
+  .mark.load-high .flow-line { animation: tarmacFlow 0.85s linear infinite; }
+  .mark .flow-line.mid { stroke-dasharray: 34 14; }
+  .mark.load-idle .flow-line.mid { stroke-dasharray: none; }
+  @keyframes tarmacFlow {
+    from { stroke-dashoffset: 48; }
+    to { stroke-dashoffset: 0; }
+  }
+  .eyebrow {
     font-family: var(--mono);
-    color: #06121f;
-    font-size: 14px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--hip);
+    margin-bottom: 1px;
   }
   h1 {
     margin: 0;
-    font-size: 16px;
-    font-weight: 700;
+    font-size: 19px;
+    font-weight: 800;
     letter-spacing: -0.02em;
+    color: var(--cream);
+    line-height: 1.15;
+  }
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
   }
   .stat-pills {
     display: flex;
@@ -78,10 +113,10 @@
     gap: 14px;
     flex-wrap: wrap;
     font-family: var(--mono);
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .stat-item { display: inline-flex; align-items: baseline; gap: 5px; }
-  .stat-item strong { font-size: 14px; font-weight: 700; }
+  .stat-item strong { font-size: 14px; font-weight: 700; color: var(--cream); }
   .controls {
     display: flex;
     align-items: center;
@@ -92,17 +127,19 @@
     align-items: center;
     gap: 6px;
     padding: 3px 9px;
-    border-radius: 999px;
+    border-radius: 5px;
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 600;
-    background: var(--green-bg);
-    color: var(--green);
+    letter-spacing: 0.06em;
+    background: var(--sage-bg);
+    color: var(--sage);
+    border: 1px solid rgba(110, 168, 135, 0.3);
   }
-  .live-pill.paused { background: var(--amber-bg); color: var(--amber); }
-  .live-pill.err { background: var(--rose-bg); color: var(--rose); }
+  .live-pill.paused { background: var(--amber-bg); color: var(--amber); border-color: rgba(217, 160, 74, 0.35); }
+  .live-pill.err { background: var(--rose-bg); color: var(--rose); border-color: rgba(217, 100, 100, 0.35); }
   .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-  .live-pill:not(.paused):not(.err) .dot { animation: pulse 1.6s infinite; }
+  .live-pill:not(.paused):not(.err) .dot { animation: pulse 1.8s infinite; }
   @keyframes pulse {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.3; }
@@ -111,18 +148,19 @@
     background: var(--surface);
     color: var(--muted);
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 5px;
     padding: 4px 10px;
-    font-size: 12px;
+    font-family: var(--mono);
+    font-size: 11px;
     cursor: pointer;
   }
-  button:hover { color: var(--text); border-color: #334666; }
+  button:hover { color: var(--cream); border-color: var(--border-hi); background: var(--surface-2); }
 
   /* Cards */
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: 8px;
     margin-bottom: 14px;
     overflow: hidden;
   }
@@ -135,11 +173,12 @@
     border-bottom: 1px solid var(--border);
   }
   .card-title {
-    font-size: 11.5px;
-    font-weight: 700;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: #b7c6dc;
+    letter-spacing: 0.1em;
+    color: var(--muted);
   }
 
   /* Tables */
@@ -147,25 +186,26 @@
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th {
     text-align: left;
-    font-size: 10.5px;
+    font-family: var(--mono);
+    font-size: 10px;
     font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--muted);
-    padding: 7px 14px;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+    padding: 8px 14px;
     border-bottom: 1px solid var(--border);
     white-space: nowrap;
   }
   td {
     padding: 9px 14px;
-    border-bottom: 1px solid rgba(31, 43, 64, 0.55);
+    border-bottom: 1px solid rgba(42, 52, 66, 0.55);
     vertical-align: middle;
     white-space: nowrap;
   }
   tr:last-child td { border-bottom: none; }
   tbody tr.clickable { cursor: pointer; }
-  tbody tr.clickable:hover { background: rgba(56, 189, 248, 0.05); }
-  tbody tr.selected { background: rgba(56, 189, 248, 0.12); }
+  tbody tr.clickable:hover { background: rgba(237, 231, 218, 0.03); }
+  tbody tr.selected { background: rgba(217, 91, 50, 0.1); }
 
   /* Badges & Chips */
   .badge {
@@ -173,15 +213,17 @@
     align-items: center;
     gap: 5px;
     padding: 2px 7px;
-    border-radius: 5px;
+    border-radius: 4px;
     font-family: var(--mono);
     font-size: 11px;
     font-weight: 600;
   }
-  .b-green { background: var(--green-bg); color: var(--green); }
+  .b-sage { background: var(--sage-bg); color: var(--sage); }
   .b-amber { background: var(--amber-bg); color: var(--amber); }
+  .b-hip { background: var(--hip-bg); color: var(--hip-soft); border: 1px solid rgba(217, 91, 50, 0.35); }
+  .b-cuda { background: var(--cuda-bg); color: var(--cuda); border: 1px solid rgba(127, 163, 196, 0.35); }
   .b-rose { background: var(--rose-bg); color: var(--rose); }
-  .b-muted { background: rgba(132, 148, 173, 0.13); color: var(--muted); }
+  .b-muted { background: rgba(130, 146, 166, 0.12); color: var(--muted); }
 
   .sess-chip {
     display: inline-flex;
@@ -191,13 +233,13 @@
     font-size: 11.5px;
     font-weight: 600;
     padding: 2px 7px;
-    border-radius: 5px;
+    border-radius: 4px;
     border: 1px solid transparent;
   }
-  .sess-swatch { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-  .client-tag { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: 6px; }
+  .sess-swatch { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .client-tag { font-family: var(--mono); font-size: 11px; color: var(--dim); margin-left: 7px; }
 
-  /* Nodes */
+  /* Nodes (Chinook top accent stripe: glacier blue for CUDA, vermilion for HIP) */
   .nodes-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
@@ -206,16 +248,100 @@
   }
   @media (max-width: 480px) {
     .nodes-grid { grid-template-columns: 1fr; }
-    .wrap { padding: 12px 10px 28px; }
+    .wrap { padding: 14px 12px 28px; }
   }
   .node-card {
+    position: relative;
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px 14px;
+    border-radius: 8px;
+    padding: 15px 15px 13px;
     display: flex;
     flex-direction: column;
     gap: 10px;
+    overflow: hidden;
+  }
+  /* Animated Chinook top utilization rail (glacier blue for CUDA, vermilion for HIP) */
+  .node-card::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 3px;
+    background: var(--border-hi);
+    opacity: 0.55;
+  }
+  .node-card.cuda::before { background: var(--cuda); }
+  .node-card.rocm::before { background: var(--hip); }
+  .node-card.load-light::before,
+  .node-card.load-med::before,
+  .node-card.load-high::before {
+    opacity: 1;
+    background-size: 220% 100%;
+  }
+  .node-card.cuda.load-light::before,
+  .node-card.cuda.load-med::before,
+  .node-card.cuda.load-high::before {
+    background-image: linear-gradient(90deg, #3C5670 0%, #7FA3C4 35%, #EDE7DA 50%, #7FA3C4 65%, #3C5670 100%);
+  }
+  .node-card.rocm.load-light::before,
+  .node-card.rocm.load-med::before,
+  .node-card.rocm.load-high::before {
+    background-image: linear-gradient(90deg, #6B2E1B 0%, #D95B32 35%, #EDE7DA 50%, #D95B32 65%, #6B2E1B 100%);
+  }
+  .node-card.load-light::before { animation: railSweep 3.2s linear infinite; }
+  .node-card.load-med::before { animation: railSweep 1.6s linear infinite; }
+  .node-card.load-high::before { animation: railSweep 0.85s linear infinite; box-shadow: 0 0 12px rgba(217, 91, 50, 0.35); }
+  .node-card.cuda.load-high::before { box-shadow: 0 0 12px rgba(127, 163, 196, 0.38); }
+  @keyframes railSweep {
+    0% { background-position: 200% 0; }
+    100% { background-position: -20% 0; }
+  }
+
+  /* 4-bar utilization telemetry meter */
+  .util-meter {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 12px;
+    margin-right: 6px;
+  }
+  .util-bar {
+    width: 3px;
+    border-radius: 1px;
+    background: #2C3848;
+  }
+  .util-bar:nth-child(1) { height: 4px; }
+  .util-bar:nth-child(2) { height: 7px; }
+  .util-bar:nth-child(3) { height: 10px; }
+  .util-bar:nth-child(4) { height: 12px; }
+  .util-bar.on.cuda { background: var(--cuda); }
+  .util-bar.on.rocm { background: var(--hip); }
+  .util-bar.on { background: var(--cream); }
+  .load-light .util-bar.on { animation: barPulse 2.4s ease-in-out infinite; }
+  .load-med .util-bar.on { animation: barPulse 1.3s ease-in-out infinite; }
+  .load-high .util-bar.on { animation: barPulse 0.7s ease-in-out infinite; }
+  .util-bar.on:nth-child(2) { animation-delay: 0.14s; }
+  .util-bar.on:nth-child(3) { animation-delay: 0.28s; }
+  .util-bar.on:nth-child(4) { animation-delay: 0.42s; }
+  @keyframes barPulse {
+    0%, 100% { opacity: 1; transform: scaleY(1); }
+    50% { opacity: 0.48; transform: scaleY(0.76); }
+  }
+
+  .pip.used {
+    background: var(--cream);
+    border-color: var(--cream);
+    animation: pipBreath 1.6s ease-in-out infinite;
+  }
+  .pip.used:nth-child(2) { animation-delay: 0.22s; }
+  .pip.used:nth-child(3) { animation-delay: 0.44s; }
+  .pip.used:nth-child(4) { animation-delay: 0.66s; }
+  @keyframes pipBreath {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.55; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .flow-line, .node-card::before, .util-bar, .pip.used, .live-pill .dot { animation: none !important; }
   }
   .node-top {
     display: flex;
@@ -227,15 +353,16 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    font-family: var(--mono);
-    font-size: 14px;
+    font-size: 15px;
     font-weight: 700;
+    color: var(--cream);
+    letter-spacing: -0.01em;
   }
   .health-dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
-    background: var(--green);
+    background: var(--sage);
   }
   .health-dot.warn { background: var(--amber); }
   .health-dot.off { background: var(--rose); }
@@ -248,79 +375,83 @@
     gap: 8px;
     align-items: center;
   }
-  .inst-list { display: flex; flex-direction: column; gap: 6px; }
+  .inst-list { display: flex; flex-direction: column; gap: 7px; }
   .inst-row {
     background: var(--surface-2);
-    border: 1px solid rgba(31, 43, 64, 0.9);
-    border-radius: 7px;
-    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 9px 11px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
   }
-  .pips { display: inline-flex; align-items: center; gap: 3px; margin-right: 6px; }
-  .pip { width: 7px; height: 11px; border-radius: 2px; border: 1px solid #354768; }
-  .pip.used { background: var(--green); border-color: var(--green); }
+  .inst-recipe { color: var(--cream); font-weight: 600; }
+  .pips { display: inline-flex; align-items: center; gap: 3px; margin-right: 7px; }
+  .pip { width: 7px; height: 11px; border-radius: 2px; border: 1px solid #3A495E; }
+  .pip.used.cuda { background: var(--cuda); border-color: var(--cuda); }
+  .pip.used.rocm { background: var(--hip); border-color: var(--hip); }
 
   .lease-box {
     background: var(--rose-bg);
-    border: 1px solid rgba(251, 113, 133, 0.35);
-    border-radius: 7px;
+    border: 1px solid rgba(217, 100, 100, 0.35);
+    border-radius: 6px;
     padding: 6px 10px;
     font-family: var(--mono);
     font-size: 11.5px;
-    color: #fecdd3;
+    color: #F3C2C2;
   }
   .queue-bar {
     background: var(--amber-bg);
-    border-top: 1px solid rgba(245, 158, 11, 0.25);
+    border-top: 1px solid rgba(217, 160, 74, 0.25);
     padding: 7px 14px;
     font-family: var(--mono);
     font-size: 11.5px;
-    color: #fde68a;
+    color: #F2D7A7;
   }
 
   /* Collapsible Detail Drawers */
   details.drawer {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 10px;
-    margin-bottom: 12px;
+    border-radius: 8px;
+    margin-bottom: 10px;
     overflow: hidden;
   }
   details.drawer summary {
     list-style: none;
     cursor: pointer;
-    padding: 10px 14px;
+    padding: 9px 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 12px;
+    font-family: var(--mono);
+    font-size: 11px;
     font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
     color: var(--muted);
     user-select: none;
   }
   details.drawer summary::-webkit-details-marker { display: none; }
-  details.drawer summary:hover { color: var(--text); }
-  details.drawer[open] summary { border-bottom: 1px solid var(--border); color: var(--text); }
-  .caret { display: inline-block; width: 14px; font-family: var(--mono); transition: transform 0.15s; }
+  details.drawer summary:hover { color: var(--cream); }
+  details.drawer[open] summary { border-bottom: 1px solid var(--border); color: var(--cream); }
+  .caret { display: inline-block; width: 14px; transition: transform 0.15s; color: var(--hip); }
   details.drawer[open] .caret { transform: rotate(90deg); }
 
   .bar {
     display: inline-block;
-    width: 64px;
+    width: 68px;
     height: 5px;
-    background: #1d293e;
+    background: #253040;
     border-radius: 999px;
     overflow: hidden;
     vertical-align: middle;
-    margin-right: 6px;
+    margin-right: 7px;
   }
-  .bar-fill { height: 100%; background: var(--sky); }
-  .bar-fill.green { background: var(--green); }
-  .bar-fill.amber { background: var(--amber); }
+  .bar-fill { height: 100%; background: var(--cuda); }
+  .bar-fill.hip { background: var(--hip); }
 
   .recipe-pill {
     display: inline-block;
@@ -329,26 +460,56 @@
     padding: 2px 6px;
     border-radius: 4px;
     margin: 2px 4px 2px 0;
-    background: rgba(132, 148, 173, 0.09);
-    border: 1px solid rgba(132, 148, 173, 0.2);
+    background: rgba(91, 110, 132, 0.14);
+    border: 1px solid var(--border);
     color: var(--muted);
   }
-  .recipe-pill.warm { background: var(--green-bg); border-color: rgba(34, 197, 94, 0.35); color: var(--green); }
-  .empty { color: var(--muted); font-size: 12px; padding: 12px 14px; }
+  .recipe-pill.warm { background: var(--sage-bg); border-color: rgba(110, 168, 135, 0.35); color: var(--sage); }
+  .empty { color: var(--muted); font-size: 12px; padding: 13px 14px; }
   .reason-cell { white-space: normal; max-width: 320px; color: var(--muted); font-size: 11.5px; }
+
+  footer {
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    letter-spacing: 0.05em;
+    color: var(--dim);
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div class="brand">
-      <div class="logo">T</div>
-      <h1>Tarmac</h1>
-      <div class="stat-pills" id="statPills"></div>
+      <svg id="tarmacMark" class="mark load-idle" viewBox="0 0 240 240" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <defs><clipPath id="tClip"><circle cx="120" cy="120" r="100"/></clipPath></defs>
+        <circle cx="120" cy="120" r="108" fill="#181D26" stroke="#EDE7DA" stroke-width="4"/>
+        <circle cx="120" cy="120" r="100" fill="#13171F" stroke="#303B4A" stroke-width="2"/>
+        <g clip-path="url(#tClip)">
+          <path class="flow-line" d="M 18 76 C 74 76, 108 76, 136 96 C 162 114, 186 114, 224 114" stroke="#7FA3C4" stroke-width="8" stroke-linecap="round"/>
+          <path class="flow-line mid" d="M 18 120 L 224 120" stroke="#D95B32" stroke-width="11" stroke-linecap="round"/>
+          <path class="flow-line" d="M 18 164 C 74 164, 108 164, 136 144 C 162 126, 186 126, 224 126" stroke="#EDE7DA" stroke-width="7.5" stroke-linecap="round"/>
+          <circle cx="96" cy="120" r="11" fill="#EDE7DA"/>
+          <circle cx="96" cy="120" r="5" fill="#13171F"/>
+        </g>
+      </svg>
+      <div>
+        <div class="eyebrow">TARMAC · FLEET ROUTER</div>
+        <h1>Tarmac</h1>
+      </div>
     </div>
-    <div class="controls">
-      <span class="live-pill" id="livePill"><span class="dot"></span><span id="liveText">LIVE</span></span>
-      <button id="toggleBtn" type="button">Pause</button>
+    <div class="header-right">
+      <div class="stat-pills" id="statPills"></div>
+      <div class="controls">
+        <span class="live-pill" id="livePill"><span class="dot"></span><span id="liveText">LIVE</span></span>
+        <button id="toggleBtn" type="button">Pause</button>
+      </div>
     </div>
   </header>
 
@@ -378,13 +539,19 @@
     </summary>
     <div id="detailsBody"></div>
   </details>
+
+  <footer>
+    <span>TARMAC · LOCAL LLM FLEET</span>
+    <span id="footerMeta">connecting…</span>
+  </footer>
 </div>
 
 <script>
 (() => {
+  // Warm Chinook-harmonized session swatches (cream, vermilion, glacier blue, sage, ochre, dusty rose)
   const PALETTE = [
-    '#38bdf8', '#22c55e', '#f59e0b', '#a78bfa',
-    '#fb7185', '#2dd4bf', '#f97316', '#60a5fa'
+    '#EDE7DA', '#E5744F', '#7FA3C4', '#6EA887',
+    '#D9A04A', '#B59AD8', '#73B5B2', '#D97B7B'
   ];
   let paused = false;
   let showIdle = false;
@@ -403,7 +570,7 @@
   }
   function sessChip(sid) {
     const col = sessColor(sid || 'anon');
-    return `<span class="sess-chip" style="background:${col}1f;border-color:${col}50;color:${col}"><span class="sess-swatch" style="background:${col}"></span>${esc(sid || 'anon')}</span>`;
+    return `<span class="sess-chip" style="background:${col}1c;border-color:${col}4d;color:${col}"><span class="sess-swatch" style="background:${col}"></span>${esc(sid || 'anon')}</span>`;
   }
   function fmtTok(n) {
     if (!n || n <= 0) return '0';
@@ -438,27 +605,35 @@
       if (!cur || a.elapsed_s > cur.elapsed_s) activeBySess.set(a.session_id, a);
     }
 
-    // Inline header metrics
-    const speedStr = sum.total_decode_tps > 0 ? `${sum.total_decode_tps.toFixed(0)} t/s` : 'idle';
+    const speedStr = sum.total_decode_tps > 0 ? `${sum.total_decode_tps.toFixed(0)} tok/s` : 'idle';
     const qPart = sum.queued_requests > 0 ? ` <span class="badge b-amber">${sum.queued_requests} queued</span>` : '';
     document.getElementById('statPills').innerHTML = `
-      <span class="stat-item"><strong style="color:${sum.active_requests ? 'var(--green)' : 'var(--text)'}">${sum.active_requests || 0}</strong><span class="muted">streaming</span>${qPart}</span>
+      <span class="stat-item"><strong style="color:${sum.active_requests ? 'var(--hip-soft)' : 'var(--cream)'}">${sum.active_requests || 0}</strong><span class="muted">streaming</span>${qPart}</span>
       <span class="stat-item"><strong>${sum.active_sessions || 0}</strong><span class="muted">delegates</span></span>
-      <span class="stat-item"><strong style="color:${sum.total_decode_tps ? 'var(--sky)' : 'var(--muted)'}">${speedStr}</strong></span>
+      <span class="stat-item"><strong style="color:${sum.total_decode_tps ? 'var(--cuda)' : 'var(--muted)'}">${speedStr}</strong></span>
       <span class="stat-item"><strong>${sum.nodes_healthy || 0}/${sum.nodes_total || 0}</strong><span class="muted">nodes</span></span>
     `;
 
-    // Unified Delegates & Sessions table (active + between_turns by default; idle behind toggle)
+    // Pace the Tarmac header emblem airflow by overall fleet utilization
+    const markEl = document.getElementById('tarmacMark');
+    if (markEl) {
+      const act = sum.active_requests || 0;
+      const fleetCls = act >= 3 || (sum.queued_requests || 0) > 0 ? 'load-high'
+        : (act === 2 ? 'load-med' : (act === 1 ? 'load-light' : 'load-idle'));
+      markEl.setAttribute('class', 'mark ' + fleetCls);
+    }
+
+    // Unified Delegates & Sessions table
     const allSessions = d.sessions || [];
     const idleCount = allSessions.filter(s => s.status === 'idle').length;
     const visibleSessions = showIdle ? allSessions : allSessions.filter(s => s.status !== 'idle');
 
     const metaParts = [];
     if (selectedSession) {
-      metaParts.push(`filter: ${esc(selectedSession)} <button type="button" id="clearFilterBtn" style="padding:1px 7px;font-size:11px">Clear</button>`);
+      metaParts.push(`filter: ${esc(selectedSession)} <button type="button" id="clearFilterBtn" style="padding:1px 7px;font-size:10.5px">Clear</button>`);
     }
     if (idleCount > 0) {
-      metaParts.push(`<button type="button" id="idleToggleBtn" style="padding:1px 7px;font-size:11px">${showIdle ? 'Hide' : 'Show'} ${idleCount} idle</button>`);
+      metaParts.push(`<button type="button" id="idleToggleBtn" style="padding:1px 7px;font-size:10.5px">${showIdle ? 'Hide' : 'Show'} ${idleCount} idle</button>`);
     }
     document.getElementById('sessionsMeta').innerHTML = metaParts.join(' ');
     const clrBtn = document.getElementById('clearFilterBtn');
@@ -482,7 +657,7 @@
               let stHTML;
               if (s.status === 'generating') {
                 const el = live ? ` ${fmtDur(live.elapsed_s)}` : '';
-                stHTML = `<span class="badge b-green">● Generating${el}</span>`;
+                stHTML = `<span class="badge b-sage">● Generating${el}</span>`;
               } else if (s.status === 'between_turns') {
                 stHTML = `<span class="badge b-amber">◐ Tooling</span> <span class="mono muted">${fmtAgo(s.last_seen_s)}</span>`;
               } else {
@@ -493,14 +668,14 @@
                 ? Math.round((live.cached_tokens / live.prompt_tokens) * 100)
                 : Math.round(s.cache_hit_pct || 0);
               const turnsLabel = s.turns ? `${s.turns}t` : '1t';
-              const spd = s.last_decode_tps ? `${s.last_decode_tps.toFixed(0)} t/s` : '—';
+              const spd = s.last_decode_tps ? `${s.last_decode_tps.toFixed(0)} tok/s` : '—';
               return `
                 <tr class="clickable ${selectedSession === s.session_id ? 'selected' : ''}" data-sid="${esc(s.session_id)}">
                   <td>${sessChip(s.session_id)}<span class="client-tag">${esc(s.api_key || '')}</span></td>
                   <td>${stHTML}</td>
                   <td class="mono">${esc(s.last_node)}<span class="muted">/</span>${esc(s.last_recipe)}</td>
                   <td class="mono">${fmtTok(ctx)} <span class="muted">· ${cachePct}% cache · ${turnsLabel}</span></td>
-                  <td class="mono">${spd}</td>
+                  <td class="mono" style="color:var(--cream)">${spd}</td>
                 </tr>
               `;
             }).join('')}
@@ -517,17 +692,21 @@
       });
     }
 
-    // Queued banner (only when non-empty)
     const queued = d.queued || [];
     document.getElementById('queueBar').innerHTML = queued.length
       ? `<div class="queue-bar">Queued (${queued.length}): ${queued.map(q => `${esc(q.session_id)} (${esc(q.model)}, ${fmtDur(q.wait_s)})`).join(' · ')}</div>`
       : '';
 
-    // Compact Node Cards (running LLM models + GPU summary + leases only)
+    // Node cards styled after Chinook's CUDA (steel blue) vs HIP (vermilion) cards
     const nodes = d.nodes || [];
     document.getElementById('nodesGrid').innerHTML = nodes.map(n => {
       const dotCls = n.health === 'healthy' ? '' : (n.health === 'draining' || n.health === 'suspect' ? 'warn' : 'off');
       const gpus = n.gpus || [];
+      const backend = (gpus[0] && gpus[0].backend) ? gpus[0].backend.toLowerCase() : '';
+      const archCls = backend === 'cuda' ? 'cuda' : (backend === 'rocm' ? 'rocm' : '');
+      const archBadge = backend === 'cuda'
+        ? '<span class="badge b-cuda">CUDA</span>'
+        : (backend === 'rocm' ? '<span class="badge b-hip">ROCm HIP</span>' : '');
       const foreignBusy = gpus.some(g => g.foreign_busy);
       const hasTelemetry = gpus.some(g => (g.vram_used_gb || 0) > 0.2 || (g.util_pct || 0) > 0 || (g.temp_c || 0) > 0 || (g.power_w || 0) > 0);
 
@@ -548,7 +727,7 @@
           hwSummary = `${gpus.length}× ${esc(name0)}${suffix}`;
         }
       }
-      const busyTag = foreignBusy ? '<span class="badge b-rose">FOREIGN-BUSY</span>' : '';
+      const rightTags = [foreignBusy ? '<span class="badge b-rose">FOREIGN-BUSY</span>' : '', archBadge].filter(Boolean).join(' ');
 
       const leaseHTML = (n.leases || []).map(l => `
         <div class="lease-box">LEASED: ${esc(l.purpose || l.owner)} (${(l.allocated_gpus || []).length} GPU${(l.allocated_gpus || []).length === 1 ? '' : 's'})</div>
@@ -556,33 +735,45 @@
 
       const llmInsts = (n.instances || []).filter(i => i.model);
       const starting = n.pending_starts || [];
+      const totalSlots = llmInsts.reduce((a, i) => a + Math.max(1, i.slots_total || 1), 0);
+      const usedSlots = llmInsts.reduce((a, i) => a + (i.in_flight || 0), 0);
+      const slotRatio = totalSlots > 0 ? usedSlots / totalSlots : 0;
+      const gpuRatio = gpus.length ? (Math.max(...gpus.map(g => g.util_pct || 0)) / 100.0) : 0;
+      const loadRatio = Math.max(slotRatio, gpuRatio, starting.length ? 0.35 : 0);
+      const loadCls = loadRatio >= 0.72 || foreignBusy ? 'load-high'
+        : (loadRatio >= 0.35 ? 'load-med' : (loadRatio > 0.05 || usedSlots > 0 ? 'load-light' : 'load-idle'));
+      const litBars = loadCls === 'load-high' ? 4 : (loadCls === 'load-med' ? 3 : (loadCls === 'load-light' ? 2 : 0));
+      let meterHTML = '<span class="util-meter" title="Node utilization">';
+      for (let b = 1; b <= 4; b++) meterHTML += `<span class="util-bar ${b <= litBars ? 'on ' + archCls : ''}"></span>`;
+      meterHTML += '</span>';
+
       const instHTML = (llmInsts.length || starting.length) ? `
         <div class="inst-list">
           ${llmInsts.map(inst => {
             const total = Math.max(1, inst.slots_total || 1);
             const used = Math.min(total, inst.in_flight || 0);
             let pips = '';
-            for (let k = 0; k < total; k++) pips += `<span class="pip ${k < used ? 'used' : ''}"></span>`;
+            for (let k = 0; k < total; k++) pips += `<span class="pip ${k < used ? 'used ' + archCls : ''}"></span>`;
             const st = inst.quarantined ? ' <span class="badge b-rose">quarantined</span>' : '';
             return `
               <div class="inst-row">
-                <span class="mono"><strong>${esc(inst.recipe)}</strong>${st}</span>
+                <span class="mono inst-recipe">${esc(inst.recipe)}${st}</span>
                 <span class="mono">
                   <span class="pips">${pips}</span>${inst.in_flight}/${inst.slots_total}
-                  <span class="muted"> · ${(inst.decode_tps || 0).toFixed(0)} t/s</span>
+                  <span class="muted"> · ${(inst.decode_tps || 0).toFixed(0)} tok/s</span>
                 </span>
               </div>
             `;
           }).join('')}
-          ${starting.map(r => `<div class="inst-row"><span class="mono"><strong>${esc(r)}</strong></span><span class="badge b-amber">starting…</span></div>`).join('')}
+          ${starting.map(r => `<div class="inst-row"><span class="mono inst-recipe">${esc(r)}</span><span class="badge b-amber">starting…</span></div>`).join('')}
         </div>
       ` : `<div class="muted" style="font-size:12px">Idle (loads on demand)</div>`;
 
       return `
-        <div class="node-card">
+        <div class="node-card ${archCls} ${loadCls}">
           <div class="node-top">
             <span class="node-name"><span class="health-dot ${dotCls}"></span>${esc(n.id)}</span>
-            ${busyTag}
+            <div style="display:flex;align-items:center;gap:6px">${meterHTML}${rightTags}</div>
           </div>
           <div class="hw-line">${hwSummary}</div>
           ${leaseHTML}
@@ -591,7 +782,7 @@
       `;
     }).join('');
 
-    // Collapsible Drawer 1: Recent Turns
+    // Drawer 1: Recent Turns
     const recent = (d.recent || []).filter(r => !selectedSession || r.session_id === selectedSession);
     document.getElementById('recentSummary').textContent = `${recent.length}${selectedSession ? ' (filtered)' : ''}`;
     if (!recent.length) {
@@ -616,7 +807,7 @@
                   <td class="mono">${fmtTok(r.prompt_tokens)} <span class="muted">(${cp}%)</span></td>
                   <td class="mono">${fmtTok(r.output_tokens)}</td>
                   <td class="mono">${fmtDur(r.duration_s)}</td>
-                  <td class="mono">${r.decode_tps ? r.decode_tps.toFixed(0) + ' t/s' : '—'}</td>
+                  <td class="mono" style="color:var(--cream)">${r.decode_tps ? r.decode_tps.toFixed(0) + ' tok/s' : '—'}</td>
                   <td class="reason-cell">${esc(r.reason || '—')}</td>
                 </tr>
               `;
@@ -626,13 +817,13 @@
       `;
     }
 
-    // Collapsible Drawer 2: Fleet Hardware, RAM, Services & Cold Recipes
+    // Drawer 2: Hardware, RAM & Recipes
     const pins = d.pins || {};
     const pinEntries = Object.entries(pins);
-    document.getElementById('detailsSummary').textContent = `uptime ${fmtDur(d.uptime_s)} · ${fmtTime(d.timestamp)}`;
+    document.getElementById('detailsSummary').textContent = `${nodes.length} nodes`;
     document.getElementById('detailsBody').innerHTML = `
-      <div style="padding:12px 14px;display:flex;flex-direction:column;gap:12px">
-        ${pinEntries.length ? `<div class="mono" style="font-size:12px">Pins: ${pinEntries.map(([m, p]) => `${esc(m)}→${esc(p.recipe || '')}${p.node_id ? '@' + esc(p.node_id) : ''}`).join(', ')}</div>` : ''}
+      <div style="padding:12px 14px;display:flex;flex-direction:column;gap:10px">
+        ${pinEntries.length ? `<div class="mono" style="font-size:12px;color:var(--cream)">Pins: ${pinEntries.map(([m, p]) => `${esc(m)}→${esc(p.recipe || '')}${p.node_id ? '@' + esc(p.node_id) : ''}`).join(', ')}</div>` : ''}
         ${nodes.map(n => {
           const h = n.host || {};
           const ramUsed = Math.max(0, (h.ram_total_gb || 0) - (h.ram_avail_gb || 0));
@@ -640,13 +831,14 @@
           const warm = new Set((n.instances || []).map(i => i.recipe));
           const gLines = (n.gpus || []).map(g => {
             const vp = g.vram_total_gb > 0 ? (g.vram_used_gb / g.vram_total_gb) * 100 : 0;
-            return `<div class="mono" style="font-size:11.5px;margin-top:4px">${esc(g.pci_addr)} · ${esc(g.name || g.backend)} · <span class="bar"><span class="bar-fill ${vp > 85 ? 'amber' : 'green'}" style="width:${vp.toFixed(0)}%"></span></span>${(g.vram_used_gb || 0).toFixed(1)}/${(g.vram_total_gb || 0).toFixed(0)}G · ${Math.round(g.util_pct || 0)}% · ${g.temp_c ? Math.round(g.temp_c) + '°C' : '—'} · ${g.power_w ? Math.round(g.power_w) + 'W' : '—'}</div>`;
+            const fillCls = g.backend === 'rocm' ? 'hip' : '';
+            return `<div class="mono" style="font-size:11.5px;margin-top:4px">${esc(g.pci_addr)} · ${esc(g.name || g.backend)} · <span class="bar"><span class="bar-fill ${fillCls}" style="width:${vp.toFixed(0)}%"></span></span>${(g.vram_used_gb || 0).toFixed(1)}/${(g.vram_total_gb || 0).toFixed(0)}G · ${Math.round(g.util_pct || 0)}% · ${g.temp_c ? Math.round(g.temp_c) + '°C' : '—'} · ${g.power_w ? Math.round(g.power_w) + 'W' : '—'}</div>`;
           }).join('');
           const recipes = (n.available_recipes || []).map(r => `<span class="recipe-pill ${warm.has(r) ? 'warm' : ''}">${esc(r)}</span>`).join('');
           return `
-            <div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:var(--surface-2)">
+            <div style="border:1px solid var(--border);border-radius:6px;padding:10px 12px;background:var(--surface-2)">
               <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:6px">
-                <strong class="mono">${esc(n.id)}</strong>
+                <strong class="mono" style="color:var(--cream)">${esc(n.id)}</strong>
                 <span class="mono muted" style="font-size:11.5px">RAM ${(h.ram_avail_gb || 0).toFixed(1)}/${(h.ram_total_gb || 0).toFixed(1)} GB avail (${ramPct.toFixed(0)}% used) · load ${(h.load_1m || 0).toFixed(2)}</span>
               </div>
               ${gLines}
@@ -656,6 +848,8 @@
         }).join('')}
       </div>
     `;
+
+    document.getElementById('footerMeta').textContent = `UPTIME ${fmtDur(d.uptime_s)} · UPDATED ${fmtTime(d.timestamp)}`;
   }
 
   async function poll() {
