@@ -11,13 +11,14 @@
 </p>
 
 <p align="center">
-  <strong>Hardware-aware local LLM fleet router, scheduler, and GPU/RAM lease coordinator.</strong><br>
-  Unify heterogeneous machines (mixed <strong>NVIDIA CUDA</strong>, <strong>AMD ROCm HIP</strong>, and <strong>Intel Arc Vulkan/SYCL</strong> GPUs) running bare-metal engines like <code>llama.cpp</code>, <a href="https://github.com/danexpo/chinook">Chinook</a>, and <code>ComfyUI</code> behind one OpenAI + Anthropic endpoint.
+  <strong>Turn every spare GPU on your home network into one smart local AI API.</strong><br>
+  Pool mixed <strong>NVIDIA</strong>, <strong>AMD</strong>, and <strong>Intel Arc</strong> machines behind one OpenAI + Anthropic endpoint. Tarmac wakes models on demand, routes each turn to whichever GPU will finish fastest, keeps prompt caches warm, and gets out of the way the instant you launch a game or benchmark.
 </p>
 
 <p align="center">
+  <a href="#why-tarmac">Why Tarmac?</a> ·
   <a href="#live-dashboard">Dashboard</a> ·
-  <a href="#features">Features</a> ·
+  <a href="#under-the-hood">Under the Hood</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#gpu-leases--gaming-pc-handoff">GPU Leases</a> ·
   <a href="#cli-reference">CLI</a> ·
@@ -26,9 +27,22 @@
 
 ---
 
+## Why Tarmac?
+
+If you run local models across more than one box — say an old server with NVIDIA cards, a Linux workstation with AMD GPUs, and a gaming PC with an Intel Arc or RTX card — you usually end up juggling ports, manually starting and stopping `llama-server`, fighting OOMs, and killing models by hand before launching a game.
+
+Tarmac replaces that glue with a single lightweight Go binary:
+
+- **Mix any GPUs, no Docker or Kubernetes required:** Run bare-metal `llama.cpp`, [Chinook](https://github.com/danexpo/chinook), or `ComfyUI` across NVIDIA CUDA, AMD ROCm HIP, and Intel Arc Vulkan/SYCL machines as one fleet.
+- **Routes by real speed & cache warmth, not round-robin:** Measures live prompt-processing and token-generation speed on every host and pins multi-turn conversations to the GPU that already has your prompt cached.
+- **Your gaming PC & workstation stay yours:** Idle models unload automatically, Tarmac backs off if another app grabs VRAM, and `tarmac lease` clears a GPU in seconds (even straight from a Steam launch option) and hands it back when you exit.
+- **Built for local chat + parallel coding agents:** Speaks OpenAI and Anthropic out of the box, lets interactive chat jump ahead of background agents, and tells agent orchestrators how many parallel workers your fleet can actually run (`tarmac budget`).
+
+---
+
 ## Live Dashboard
 
-Tarmac embeds a zero-dependency web observatory on its `stats_listen` port (`http://<coordinator>:8099/`) showing active delegates/sessions (`Generating` vs `Tooling` between turns), per-node CUDA / ROCm HIP / Arc Vulkan telemetry, live utilization animations, slot occupancy, GPU leases, and recent turn traces.
+Tarmac includes a built-in, zero-dependency web dashboard on `http://<coordinator>:8099/` so you can watch your fleet in real time: active chat & coding sessions (`Generating` vs `Tooling` between turns), live NVIDIA / AMD / Intel Arc VRAM, temperatures, power draw, utilization animations, GPU leases, and recent turn speeds.
 
 <p align="center">
   <img src="media/tarmac-dashboard.png" alt="Tarmac embedded live fleet dashboard across NVIDIA CUDA, AMD ROCm HIP, and Intel Arc Vulkan nodes" width="100%">
@@ -36,17 +50,17 @@ Tarmac embeds a zero-dependency web observatory on its `stats_listen` port (`htt
 
 ---
 
-## Features
+## Under the Hood
 
 - **ETA & KV-cache-aware scheduling:** Ranks warm and cold placements across nodes by predicted completion time using concurrency-bucketed EWMA prefill/decode telemetry, pooled KV-cache headroom, sticky cumulative prefix-hash affinity (HMAC-SHA256), and cache-value eviction decay.
 - **Guaranteed capability envelopes:** Enforces required context window, vision, and tool-calling constraints per logical model and alias so oversized or multimodal turns never hit an under-provisioned backend.
 - **Priority QoS & aging queue:** `interactive`, `agent`, and `batch` priority classes with interactive slot reservation, global aging queue, and first-byte failover with automatic unhealthy-instance quarantine.
-- **Heterogeneous 3-vendor node agents:**
+- **Native 3-vendor Linux node agents:**
   - **NVIDIA (CUDA):** `nvidia-smi` with `/proc/driver/nvidia` fallback and `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
   - **AMD (ROCm HIP):** DRM sysfs + KFD topology PCI-to-ROCm index mapping (`ROCR_VISIBLE_DEVICES`, never polluting `CUDA_VISIBLE_DEVICES`).
   - **Intel Arc (Vulkan / SYCL):** Discrete `i915`/`xe` DRM BAR + `hwmon` temp/energy delta probing (`GGML_VK_VISIBLE_DEVICES` / `ONEAPI_DEVICE_SELECTOR`).
   - Manages backend lifecycles via `systemd-scope` (with `MemoryMax`/`MemorySwapMax` and per-recipe idle `ttl_s`), `systemd-unit`, or `external` attach, plus `foreign_busy` protection for unmanaged GPU workloads.
-- **Whole-card GPU/RAM leases:** Reserve one GPU, all GPUs, or a specific PCI device on any node for benchmarks, kernel profiling, or gaming — Tarmac drains/unloads conflicting models and blocks new routes until the command exits or the lease is released/expires.
+- **Whole-card GPU/RAM leases:** Reserve one GPU, all GPUs, or a specific PCI device on any node — Tarmac drains/unloads conflicting models and blocks new routes until the command exits or the lease is released/expires.
 - **Protocol & service support:** OpenAI Chat Completions, stateless OpenAI Responses, Anthropic Messages + `count_tokens`, HTTP+WebSocket service passthrough (`/upstream/<service>/*` for ComfyUI, etc.), and `llama-swap`-compatible status/pause endpoints.
 - **Single static binary:** `CGO_ENABLED=0` Go binary with one external dependency (`gopkg.in/yaml.v3`) and zero-downtime `tarmac reload` / `SIGHUP` config hot-reload.
 
