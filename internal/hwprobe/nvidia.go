@@ -1,6 +1,7 @@
 package hwprobe
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/csv"
@@ -8,7 +9,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -29,8 +33,16 @@ var nvidiaNames = map[string]string{
 	"Tesla PG500-216": "V100 32GB",
 }
 
+// nvidiaFallbackVRAMGB provides known VRAM sizes when falling back to /proc/driver/nvidia
+// (e.g. during an NVML library/driver version mismatch prior to reboot).
+var nvidiaFallbackVRAMGB = map[string]float64{
+	"V100 32GB": 32.0,
+}
+
 // ProbeNvidiaGPU runs nvidia-smi and parses its output. A missing binary, an
 // unloaded driver or "No devices were found" returns ErrVendorAbsent.
+// When nvidia-smi fails with a driver/library version mismatch, it falls back
+// to /proc/driver/nvidia/gpus/*/information so GPU discovery continues working.
 // BackendIndex is nvidia-smi's index, which is PCI bus order; engines must run
 // with CUDA_DEVICE_ORDER=PCI_BUS_ID for CUDA_VISIBLE_DEVICES to agree.
 func ProbeNvidiaGPU(ctx context.Context, cfg ProbeConfig) ([]types.GPUState, error) {
@@ -39,6 +51,9 @@ func ProbeNvidiaGPU(ctx context.Context, cfg ProbeConfig) ([]types.GPUState, err
 	if bin == "" {
 		p, err := exec.LookPath("nvidia-smi")
 		if err != nil {
+			if fallback, ferr := probeProcNvidiaGPUs(cfg); ferr == nil && len(fallback) > 0 {
+				return fallback, nil
+			}
 			return nil, fmt.Errorf("%w: nvidia-smi not on PATH", ErrVendorAbsent)
 		}
 		bin = p
@@ -51,6 +66,11 @@ func ProbeNvidiaGPU(ctx context.Context, cfg ProbeConfig) ([]types.GPUState, err
 		var ee *exec.ExitError
 		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %v", ErrVendorAbsent, err)
+		}
+		if strings.Contains(msg, "Driver/library version mismatch") || strings.Contains(msg, "NVML") {
+			if fallback, ferr := probeProcNvidiaGPUs(cfg); ferr == nil && len(fallback) > 0 {
+				return fallback, nil
+			}
 		}
 		if errors.As(err, &ee) && (strings.Contains(msg, "couldn't communicate with the NVIDIA driver") ||
 			strings.Contains(msg, "No devices were found")) {
@@ -66,6 +86,69 @@ func ProbeNvidiaGPU(ctx context.Context, cfg ProbeConfig) ([]types.GPUState, err
 		return nil, fmt.Errorf("%w: nvidia-smi listed no GPUs", ErrVendorAbsent)
 	}
 	return gpus, nil
+}
+
+// probeProcNvidiaGPUs reads /proc/driver/nvidia/gpus/*/information as a fallback
+// when userspace NVML cannot talk to the running kernel module.
+func probeProcNvidiaGPUs(cfg ProbeConfig) ([]types.GPUState, error) {
+	dir := filepath.Join(cfg.ProcRoot, "driver", "nvidia", "gpus")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []types.GPUState
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		infoPath := filepath.Join(dir, e.Name(), "information")
+		f, err := os.Open(infoPath)
+		if err != nil {
+			continue
+		}
+		var model, uuid, busLoc string
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			line := sc.Text()
+			k, v, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			switch k {
+			case "Model":
+				model = v
+			case "GPU UUID":
+				uuid = v
+			case "Bus Location":
+				busLoc = v
+			}
+		}
+		_ = f.Close()
+		pci := normalizePCI(busLoc)
+		if pci == "" {
+			pci = normalizePCI(e.Name())
+		}
+		if friendly, ok := nvidiaNames[model]; ok {
+			model = friendly
+		}
+		if model == "" {
+			model = "NVIDIA GPU"
+		}
+		out = append(out, types.GPUState{
+			PCIAddr:     pci,
+			UUID:        uuid,
+			Name:        model,
+			Backend:     "cuda",
+			VRAMTotalGB: nvidiaFallbackVRAMGB[model],
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PCIAddr < out[j].PCIAddr })
+	for i := range out {
+		out[i].BackendIndex = i
+	}
+	return out, nil
 }
 
 // ParseNvidiaSMICSV parses `nvidia-smi --format=csv,noheader,nounits` output
