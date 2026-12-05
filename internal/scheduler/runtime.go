@@ -253,9 +253,6 @@ func (e *Engine) SyncExternalInstance(sync ExternalSync) []types.Plan {
 	if !ok {
 		return nil
 	}
-	if node.Health != types.NodeDraining && sync.NodeHealth != "" {
-		node.Health = sync.NodeHealth
-	}
 	if sync.Healthy {
 		node.LastHeartbeat = e.state.Now
 	}
@@ -270,7 +267,23 @@ func (e *Engine) SyncExternalInstance(sync ExternalSync) []types.Plan {
 		if exists && inst.InFlight == 0 {
 			inst.Status = types.InstanceFailed
 		}
+		// Only downgrade node health if NO other instance on this node is currently ready.
+		if node.Health != types.NodeDraining && sync.NodeHealth != "" {
+			anyReady := false
+			for _, other := range node.Instances {
+				if other.Status == types.InstanceReady {
+					anyReady = true
+					break
+				}
+			}
+			if !anyReady {
+				node.Health = sync.NodeHealth
+			}
+		}
 		return nil
+	}
+	if node.Health != types.NodeDraining {
+		node.Health = types.NodeHealthy
 	}
 
 	becameReady := false

@@ -188,7 +188,9 @@ func sessionCacheMatch(inst *types.InstanceState, req types.Request) (cachedToke
 					break
 				}
 			}
-			if matched > 0 {
+			if matched >= 3 {
+				// Require at least [tools, system, msg_0] to match so unrelated
+				// system-less chats don't false-match on empty [tools, system] hashes.
 				est := int(float64(e.CachedTokens) * float64(matched) / float64(len(e.PrefixHashes)))
 				if est > req.EstPromptTokens {
 					est = req.EstPromptTokens

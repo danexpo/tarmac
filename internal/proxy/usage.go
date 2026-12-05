@@ -57,8 +57,10 @@ func (s *sseUsageSniffer) parseLine(line []byte) {
 	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
 		return
 	}
-	// Fast path: ignore chunks that don't mention usage or token counts.
-	if !bytes.Contains(payload, []byte("usage")) && !bytes.Contains(payload, []byte("input_tokens")) {
+	// Fast path: ignore chunks that don't mention usage, timings, or token counts.
+	if !bytes.Contains(payload, []byte("usage")) &&
+		!bytes.Contains(payload, []byte("input_tokens")) &&
+		!bytes.Contains(payload, []byte("timings")) {
 		return
 	}
 	s.extractFromJSON(payload)
@@ -67,6 +69,11 @@ func (s *sseUsageSniffer) parseLine(line []byte) {
 func (s *sseUsageSniffer) extractFromJSON(data []byte) {
 	var raw struct {
 		Usage   *jsonUsage `json:"usage"`
+		Timings *struct {
+			PromptN    int `json:"prompt_n"`
+			CacheN     int `json:"cache_n"`
+			PredictedN int `json:"predicted_n"`
+		} `json:"timings"`
 		Message *struct {
 			Usage *jsonUsage `json:"usage"`
 		} `json:"message"`
@@ -79,6 +86,17 @@ func (s *sseUsageSniffer) extractFromJSON(data []byte) {
 	}
 	if raw.Usage != nil {
 		s.merge(raw.Usage)
+	}
+	if raw.Timings != nil {
+		if s.metrics.PromptTokens == 0 && (raw.Timings.PromptN > 0 || raw.Timings.CacheN > 0) {
+			s.metrics.PromptTokens = raw.Timings.PromptN + raw.Timings.CacheN
+		}
+		if s.metrics.ReusedTokens == 0 && raw.Timings.CacheN > 0 {
+			s.metrics.ReusedTokens = raw.Timings.CacheN
+		}
+		if s.metrics.CompletionTokens == 0 && raw.Timings.PredictedN > 0 {
+			s.metrics.CompletionTokens = raw.Timings.PredictedN
+		}
 	}
 	if raw.Message != nil && raw.Message.Usage != nil {
 		s.merge(raw.Message.Usage)
