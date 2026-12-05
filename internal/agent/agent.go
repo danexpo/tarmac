@@ -230,9 +230,10 @@ func (a *Agent) handleDataProxy(w http.ResponseWriter, r *http.Request) {
 
 	a.mu.Lock()
 	mi, ok := a.instances[instID]
-	var upstreamStr string
+	var upstreamStr, upstreamKeyFile string
 	if ok && mi.status == types.InstanceReady {
 		upstreamStr = mi.handle.UpstreamURL
+		upstreamKeyFile = mi.recipe.Protocol.UpstreamKeyFile
 	}
 	a.mu.Unlock()
 
@@ -245,6 +246,12 @@ func (a *Agent) handleDataProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad upstream url", http.StatusBadGateway)
 		return
 	}
+	var upstreamBearer string
+	if upstreamKeyFile != "" {
+		if raw, rerr := os.ReadFile(upstreamKeyFile); rerr == nil {
+			upstreamBearer = strings.TrimSpace(string(raw))
+		}
+	}
 
 	rp := &httputil.ReverseProxy{
 		Transport:     a.proxyTrans,
@@ -256,6 +263,9 @@ func (a *Agent) handleDataProxy(w http.ResponseWriter, r *http.Request) {
 			req.URL.RawQuery = r.URL.RawQuery
 			req.Host = target.Host
 			req.Header.Del(HeaderClusterSecret)
+			if upstreamBearer != "" {
+				req.Header.Set("Authorization", "Bearer "+upstreamBearer)
+			}
 		},
 	}
 	rp.ServeHTTP(w, r)
@@ -284,6 +294,68 @@ func (a *Agent) Run(ctx context.Context) {
 	}
 }
 
+// probeExternalRecipes attaches already-running `driver: external` local services
+// automatically so pre-existing systemd services (like fnfl-qwen4 on svr6800k)
+// appear immediately as ready in coordinator status and budget without waiting for a cold start.
+func (a *Agent) probeExternalRecipes(ctx context.Context) {
+	a.mu.Lock()
+	var externals []types.RecipeSpec
+	for _, r := range a.recipes {
+		if r.Lifecycle.Driver == lifecycle.DriverExternal && r.Lifecycle.HealthURL != "" {
+			externals = append(externals, r)
+		}
+	}
+	a.mu.Unlock()
+
+	for _, r := range externals {
+		instID := "inst_" + r.Name
+		reqCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, r.Lifecycle.HealthURL, nil)
+		alive := false
+		if err == nil {
+			if r.Protocol.UpstreamKeyFile != "" {
+				if raw, rerr := os.ReadFile(r.Protocol.UpstreamKeyFile); rerr == nil {
+					if tok := strings.TrimSpace(string(raw)); tok != "" {
+						req.Header.Set("Authorization", "Bearer "+tok)
+					}
+				}
+			}
+			if resp, derr := a.httpClient.Do(req); derr == nil {
+				alive = resp.StatusCode >= 200 && resp.StatusCode < 300
+				_ = resp.Body.Close()
+			}
+		}
+		cancel()
+
+		a.mu.Lock()
+		existing, ok := a.instances[instID]
+		if alive {
+			if !ok {
+				a.instances[instID] = &managedInstance{
+					handle: lifecycle.Handle{
+						InstanceID:   instID,
+						Recipe:       r.Name,
+						Driver:       lifecycle.DriverExternal,
+						GPUs:         append([]string(nil), r.Requires.Devices...),
+						StartedAt:    time.Now(),
+						UpstreamURL:  r.Protocol.Upstream,
+						HealthURL:    r.Lifecycle.HealthURL,
+						TelemetryURL: r.Telemetry.URL,
+					},
+					recipe: r,
+					status: types.InstanceReady,
+				}
+			} else if existing.handle.Driver == lifecycle.DriverExternal {
+				existing.status = types.InstanceReady
+				existing.lastErr = ""
+			}
+		} else if ok && existing.handle.Driver == lifecycle.DriverExternal {
+			delete(a.instances, instID)
+		}
+		a.mu.Unlock()
+	}
+}
+
 func (a *Agent) triggerHeartbeat() {
 	select {
 	case a.hbTrigger <- struct{}{}:
@@ -292,6 +364,8 @@ func (a *Agent) triggerHeartbeat() {
 }
 
 func (a *Agent) probeHardware(ctx context.Context) {
+	a.probeExternalRecipes(ctx)
+
 	host, err := hwprobe.ProbeHost(a.cfg.ProbeConfig)
 	if err != nil {
 		a.logger.Printf("host probe warning: %v", err)
@@ -563,6 +637,9 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 
 	var toStop []lifecycle.Handle
 	for id, mi := range a.instances {
+		if mi.handle.Driver == lifecycle.DriverExternal {
+			continue // external services are discovered & tracked by probeExternalRecipes
+		}
 		if _, wanted := wantByID[id]; !wanted {
 			toStop = append(toStop, mi.handle)
 			delete(a.instances, id)
