@@ -258,3 +258,48 @@ func TestStatefulResponsesRejectedAndAnthropicErrorShape(t *testing.T) {
 		t.Fatalf("expected Anthropic error shape {type:error}, got: %s", rec2.Body.String())
 	}
 }
+
+func TestOpenAIEmbeddingsAndCompletionsProxy(t *testing.T) {
+	var seenPaths []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/embeddings":
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"qwen4","usage":{"prompt_tokens":6,"total_tokens":6}}`))
+		case "/v1/completions":
+			_, _ = w.Write([]byte(`{"id":"cmpl-1","object":"text_completion","choices":[{"text":" return n"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer up.Close()
+
+	h, _ := setupProxyTest(t, up.URL, up.URL)
+
+	// /v1/embeddings
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings",
+		strings.NewReader(`{"model":"qwen4","input":["hello","world"]}`))
+	req.Header.Set("Authorization", "Bearer sk-test-claude")
+	h.HandleLLM(types.ProtocolOpenAIEmbeddings)(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"embedding"`) {
+		t.Fatalf("embeddings failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Tarmac-Node") == "" {
+		t.Fatalf("missing X-Tarmac-Node header on embeddings response")
+	}
+
+	// /v1/completions
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/completions",
+		strings.NewReader(`{"model":"qwen4","prompt":"def f(n):","max_tokens":16}`))
+	req2.Header.Set("Authorization", "Bearer sk-test-claude")
+	h.HandleLLM(types.ProtocolOpenAICompletions)(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `"text_completion"`) {
+		t.Fatalf("completions failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	if len(seenPaths) != 2 || seenPaths[0] != "/v1/embeddings" || seenPaths[1] != "/v1/completions" {
+		t.Fatalf("unexpected upstream paths: %v", seenPaths)
+	}
+}

@@ -539,3 +539,51 @@ func TestExtractUsesCalibration(t *testing.T) {
 		t.Error("request IDs should be unique")
 	}
 }
+
+func TestExtractOpenAIEmbeddingsAndCompletions(t *testing.T) {
+	// Embeddings: string input
+	e1 := extract(t, types.ProtocolOpenAIEmbeddings, nil, map[string]any{
+		"model": "bge-m3",
+		"input": "hello local embeddings",
+	})
+	if e1.Protocol != types.ProtocolOpenAIEmbeddings || e1.RequestedModel != "bge-m3" || e1.EstPromptTokens == 0 {
+		t.Fatalf("unexpected embeddings string envelope: %+v", e1)
+	}
+
+	// Embeddings: batch array of strings & token arrays
+	e2 := extract(t, types.ProtocolOpenAIEmbeddings, nil, map[string]any{
+		"model": "bge-m3",
+		"input": []any{"first doc", "second doc"},
+	})
+	if len(e2.PrefixHashes) != 4 || e2.EstPromptTokens == 0 {
+		t.Fatalf("unexpected embeddings batch envelope: %+v", e2)
+	}
+
+	// Embeddings: missing or invalid input rejected
+	if _, err := Extract(types.ProtocolOpenAIEmbeddings, nil, []byte(`{"model":"bge-m3"}`), "k", secret, now, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("expected invalid request for missing embeddings input, got %v", err)
+	}
+	if _, err := Extract(types.ProtocolOpenAIEmbeddings, nil, []byte(`{"model":"bge-m3","input":42}`), "k", secret, now, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("expected invalid request for numeric embeddings input, got %v", err)
+	}
+
+	// Completions: string and array prompt
+	c1 := extract(t, types.ProtocolOpenAICompletions, nil, map[string]any{
+		"model":      "qwen4",
+		"prompt":     "def fib(n):",
+		"max_tokens": 128,
+	})
+	if c1.Protocol != types.ProtocolOpenAICompletions || c1.MaxTokens != 128 || c1.EstPromptTokens == 0 {
+		t.Fatalf("unexpected completions envelope: %+v", c1)
+	}
+	c2 := extract(t, types.ProtocolOpenAICompletions, nil, map[string]any{
+		"model":  "qwen4",
+		"prompt": []any{"part 1", "part 2"},
+	})
+	if len(c2.PrefixHashes) != 4 {
+		t.Fatalf("unexpected completions array envelope: %+v", c2)
+	}
+	if _, err := Extract(types.ProtocolOpenAICompletions, nil, []byte(`{"model":"qwen4"}`), "k", secret, now, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("expected invalid request for missing completions prompt, got %v", err)
+	}
+}

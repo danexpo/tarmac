@@ -61,25 +61,36 @@ Tarmac includes a built-in, zero-dependency web dashboard on `http://<coordinato
   - **Intel Arc (Vulkan / SYCL):** Discrete `i915`/`xe` DRM BAR + `hwmon` temp/energy delta probing (`GGML_VK_VISIBLE_DEVICES` / `ONEAPI_DEVICE_SELECTOR`).
   - Manages backend lifecycles via `systemd-scope` (with `MemoryMax`/`MemorySwapMax` and per-recipe idle `ttl_s`), `systemd-unit`, or `external` attach, plus `foreign_busy` protection for unmanaged GPU workloads.
 - **Whole-card GPU/RAM leases:** Reserve one GPU, all GPUs, or a specific PCI device on any node — Tarmac drains/unloads conflicting models and blocks new routes until the command exits or the lease is released/expires.
-- **Protocol & service support:** OpenAI Chat Completions, stateless OpenAI Responses, Anthropic Messages + `count_tokens`, HTTP+WebSocket service passthrough (`/upstream/<service>/*` for ComfyUI, etc.), and `llama-swap`-compatible status/pause endpoints.
+- **Protocol & service support:** OpenAI Chat Completions, Completions, Embeddings, stateless OpenAI Responses, Anthropic Messages + `count_tokens`, HTTP+WebSocket service passthrough (`/upstream/<service>/*` for ComfyUI, etc.), and `llama-swap`-compatible status/pause endpoints.
+- **Engine agnostic:** Recipes can launch `llama-server`, [Chinook](https://github.com/danexpo/chinook), `vLLM`, `SGLang`, `Ollama`, or any OpenAI-compatible HTTP backend — `/slots` telemetry enriches `llama.cpp`-family backends and degrades gracefully on others.
 - **Single static binary:** `CGO_ENABLED=0` Go binary with one external dependency (`gopkg.in/yaml.v3`) and zero-downtime `tarmac reload` / `SIGHUP` config hot-reload.
 
 ---
 
-## Build & Test
+## Install & Build
 
-Requires Go 1.24+:
+> **Platform note:** The coordinator runs anywhere Go builds; GPU node agents currently target **Linux with `systemd`** (`systemd-run --scope` / `systemd-unit` and sysfs/`nvidia-smi` hardware probing).
+
+**Prebuilt binaries** (`linux/amd64` and `linux/arm64`) are attached to each [GitHub Release](https://github.com/danexpo/tarmac/releases):
 
 ```bash
-# Vet and run the full test suite with race detector
+curl -fsSL https://github.com/danexpo/tarmac/releases/latest/download/tarmac-linux-amd64 -o tarmac
+chmod +x tarmac
+```
+
+Or install / build from source with Go 1.24+:
+
+```bash
+# Install directly with Go
+go install github.com/danexpo/tarmac/cmd/tarmac@latest
+
+# Or clone, test with race detector, and build a static binary
 go vet ./...
 go test -race -count=1 ./...
-
-# Include Linux host hardware/systemd checks
-TARMAC_REAL_HOST=1 go test -race -count=1 ./...
-
-# Build a static Linux binary
 CGO_ENABLED=0 go build -trimpath -o bin/tarmac ./cmd/tarmac
+
+# Optional: include live Linux host hardware/systemd checks
+TARMAC_REAL_HOST=1 go test -race -count=1 ./...
 ```
 
 ---
@@ -176,7 +187,7 @@ tarmac version                                     # Print build info
 
 ## HTTP API Summary
 
-- **Data plane (`:8092`):** `POST /v1/chat/completions`, `POST /v1/responses` (stateless), `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
+- **Data plane (`:8092`):** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/responses` (stateless), `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
 - **Services (`:8092`):** `/upstream/<service>/*` (HTTP + WebSocket passthrough with on-demand startup)
 - **Control plane (`:8092`, admin key):** `/v1/tarmac/status`, `/v1/tarmac/dashboard`, `/v1/tarmac/budget`, `/v1/tarmac/explain/<req-id>`, `/v1/tarmac/pins`, `/v1/tarmac/nodes/<id>/drain`, `/v1/tarmac/leases`, `/v1/tarmac/reload`
 - **Observability & dashboard (`:8099`):** `/` (`/ui`) embedded dashboard, `/api/dashboard`, `/api/stats`, `/health`

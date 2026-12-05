@@ -100,7 +100,7 @@ func ExtractWithMeasurement(protocol types.ProtocolKind, headers http.Header, bo
 		return nil, m, ErrMissingClusterSecret
 	}
 	switch protocol {
-	case types.ProtocolOpenAIChat, types.ProtocolOpenAIResponses, types.ProtocolAnthropicMessages, types.ProtocolAnthropicCountTokens:
+	case types.ProtocolOpenAIChat, types.ProtocolOpenAICompletions, types.ProtocolOpenAIEmbeddings, types.ProtocolOpenAIResponses, types.ProtocolAnthropicMessages, types.ProtocolAnthropicCountTokens:
 	default:
 		return nil, m, fmt.Errorf("%w: %q", ErrUnsupportedProtocol, protocol)
 	}
@@ -172,6 +172,28 @@ func ExtractWithMeasurement(protocol types.ProtocolKind, headers http.Header, bo
 			return nil, m, invalid("input is required")
 		default:
 			return nil, m, invalid("input must be a string or an array")
+		}
+	case types.ProtocolOpenAIEmbeddings:
+		switch in := root["input"].(type) {
+		case string:
+			msgs = []any{map[string]any{"role": "user", "content": in}}
+		case []any:
+			msgs = in
+		case nil:
+			return nil, m, invalid("input is required")
+		default:
+			return nil, m, invalid("input must be a string or an array")
+		}
+	case types.ProtocolOpenAICompletions:
+		switch pr := root["prompt"].(type) {
+		case string:
+			msgs = []any{map[string]any{"role": "user", "content": pr}}
+		case []any:
+			msgs = pr
+		case nil:
+			return nil, m, invalid("prompt is required")
+		default:
+			return nil, m, invalid("prompt must be a string or an array")
 		}
 	}
 
@@ -532,7 +554,7 @@ func sessionKey(ns []byte, h http.Header, root map[string]any, protocol types.Pr
 				return derive("anthropic-user", uid)
 			}
 		}
-	case types.ProtocolOpenAIChat, types.ProtocolOpenAIResponses:
+	case types.ProtocolOpenAIChat, types.ProtocolOpenAICompletions, types.ProtocolOpenAIEmbeddings, types.ProtocolOpenAIResponses:
 		if k, _ := root["prompt_cache_key"].(string); k != "" {
 			return derive("prompt-cache-key", k)
 		}

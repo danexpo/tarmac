@@ -43,12 +43,14 @@ func (s *Server) Handler() http.Handler {
 
 	// Data Plane (OpenAI + Anthropic native passthrough)
 	mux.HandleFunc("/v1/chat/completions", s.Proxy.HandleLLM(types.ProtocolOpenAIChat))
+	mux.HandleFunc("/v1/completions", s.Proxy.HandleLLM(types.ProtocolOpenAICompletions))
+	mux.HandleFunc("/v1/embeddings", s.Proxy.HandleLLM(types.ProtocolOpenAIEmbeddings))
 	mux.HandleFunc("/v1/responses", s.Proxy.HandleLLM(types.ProtocolOpenAIResponses))
 	mux.HandleFunc("/v1/messages", s.Proxy.HandleLLM(types.ProtocolAnthropicMessages))
 	mux.HandleFunc("/v1/messages/count_tokens", s.Proxy.HandleLLM(types.ProtocolAnthropicCountTokens))
 	mux.HandleFunc("/v1/models", s.Proxy.HandleModels)
 
-	// llama-swap Compatibility Shim (so claude-router, swarm-wave, eval/run.sh, monitor.py keep working)
+	// llama-swap Compatibility Shim
 	mux.HandleFunc("/running", s.handleRunningCompat)
 	mux.HandleFunc("/api/models/pause", s.handlePauseCompat)
 	mux.HandleFunc("/api/models/resume", s.handleResumeCompat)

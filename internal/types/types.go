@@ -64,6 +64,8 @@ type ProtocolKind string
 
 const (
 	ProtocolOpenAIChat           ProtocolKind = "openai-chat"
+	ProtocolOpenAICompletions    ProtocolKind = "openai-completions"
+	ProtocolOpenAIEmbeddings     ProtocolKind = "openai-embeddings"
 	ProtocolOpenAIResponses      ProtocolKind = "openai-responses"
 	ProtocolAnthropicMessages    ProtocolKind = "anthropic-messages"
 	ProtocolAnthropicCountTokens ProtocolKind = "anthropic-count-tokens"
