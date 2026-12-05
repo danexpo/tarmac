@@ -164,7 +164,10 @@ func (a *Agent) ReAdopt(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for id, h := range st.Instances {
-		rec := a.recipes[h.Recipe]
+		rec, exists := a.recipes[h.Recipe]
+		if !exists || rec.Lifecycle.Driver != h.Driver {
+			continue // drop stale handles when a recipe is removed or migrated (e.g. external -> systemd-scope)
+		}
 		a.instances[id] = &managedInstance{
 			handle: h,
 			recipe: rec,

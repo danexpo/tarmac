@@ -11,6 +11,8 @@ type usageMetrics struct {
 	PromptTokens     int
 	ReusedTokens     int
 	CompletionTokens int
+	PromptMS         float64
+	PredictedMS      float64
 }
 
 // sseUsageSniffer inspects SSE lines incrementally as chunks stream through,
@@ -70,9 +72,11 @@ func (s *sseUsageSniffer) extractFromJSON(data []byte) {
 	var raw struct {
 		Usage   *jsonUsage `json:"usage"`
 		Timings *struct {
-			PromptN    int `json:"prompt_n"`
-			CacheN     int `json:"cache_n"`
-			PredictedN int `json:"predicted_n"`
+			PromptN     int     `json:"prompt_n"`
+			CacheN      int     `json:"cache_n"`
+			PredictedN  int     `json:"predicted_n"`
+			PromptMS    float64 `json:"prompt_ms"`
+			PredictedMS float64 `json:"predicted_ms"`
 		} `json:"timings"`
 		Message *struct {
 			Usage *jsonUsage `json:"usage"`
@@ -96,6 +100,12 @@ func (s *sseUsageSniffer) extractFromJSON(data []byte) {
 		}
 		if s.metrics.CompletionTokens == 0 && raw.Timings.PredictedN > 0 {
 			s.metrics.CompletionTokens = raw.Timings.PredictedN
+		}
+		if raw.Timings.PromptMS > 0 {
+			s.metrics.PromptMS = raw.Timings.PromptMS
+		}
+		if raw.Timings.PredictedMS > 0 {
+			s.metrics.PredictedMS = raw.Timings.PredictedMS
 		}
 	}
 	if raw.Message != nil && raw.Message.Usage != nil {

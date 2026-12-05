@@ -351,10 +351,22 @@ func (h *Handler) forwardRequest(
 	finishedAt := time.Now()
 	prefillMS := 0.0
 	decodeMS := 0.0
-	if !firstByteAt.IsZero() {
-		prefillMS = float64(firstByteAt.Sub(dispatchStart).Microseconds()) / 1000.0
-		decodeMS = float64(finishedAt.Sub(firstByteAt).Microseconds()) / 1000.0
+	if usage.PromptMS > 0 || usage.PredictedMS > 0 {
+		// Engine reported exact server-side prefill/decode timings (llama.cpp / fnfl / Chinook).
+		prefillMS = usage.PromptMS
+		decodeMS = usage.PredictedMS
+	} else if isSSE && !firstByteAt.IsZero() {
+		// On streaming responses, wall-clock TTFT and stream duration approximate prefill and decode.
+		// Require a meaningful decode sample (>=8 tokens, >=20ms) so tiny 2-token replies never spike EWMA.
+		if pms := float64(firstByteAt.Sub(dispatchStart).Microseconds()) / 1000.0; pms >= 10 {
+			prefillMS = pms
+		}
+		if dms := float64(finishedAt.Sub(firstByteAt).Microseconds()) / 1000.0; dms >= 20 && usage.CompletionTokens >= 8 {
+			decodeMS = dms
+		}
 	}
+	// On non-streaming responses without engine timings, prefill & decode cannot be separated from wall-clock;
+	// leave both 0 so EWMA relies on engine /metrics telemetry instead of Write() microseconds.
 
 	obs := scheduler.CompletionObs{
 		ActualPromptTokens: usage.PromptTokens,
