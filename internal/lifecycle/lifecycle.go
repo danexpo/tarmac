@@ -239,6 +239,10 @@ func engineEnv(r types.RecipeSpec, gpuIndices []int) map[string]string {
 	case "cuda":
 		setDefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID") // match nvidia-smi / hwprobe indices
 		setDefault("CUDA_VISIBLE_DEVICES", joined)
+	case "vulkan":
+		setDefault("GGML_VK_VISIBLE_DEVICES", joined)
+	case "sycl":
+		setDefault("ONEAPI_DEVICE_SELECTOR", "level_zero:"+joined)
 	}
 	return env
 }

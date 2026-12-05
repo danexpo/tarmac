@@ -128,6 +128,12 @@ func ProbeAllGPUs(ctx context.Context, cfg ProbeConfig) ([]types.GPUState, error
 	}
 	all = append(all, nv...)
 
+	intel, err := ProbeIntelGPU(cfg)
+	if err != nil && !errors.Is(err, ErrVendorAbsent) {
+		errs = append(errs, err)
+	}
+	all = append(all, intel...)
+
 	sort.SliceStable(all, func(i, j int) bool { return all[i].PCIAddr < all[j].PCIAddr })
 	return all, errors.Join(errs...)
 }

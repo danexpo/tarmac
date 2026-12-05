@@ -20,6 +20,8 @@
     --hip-bg: rgba(217, 91, 50, 0.14);
     --cuda: #7FA3C4;
     --cuda-bg: rgba(127, 163, 196, 0.15);
+    --arc: #5FA8A0;
+    --arc-bg: rgba(95, 168, 160, 0.15);
     --sage: #6EA887;
     --sage-bg: rgba(110, 168, 135, 0.14);
     --amber: #D9A04A;
@@ -222,6 +224,7 @@
   .b-amber { background: var(--amber-bg); color: var(--amber); }
   .b-hip { background: var(--hip-bg); color: var(--hip-soft); border: 1px solid rgba(217, 91, 50, 0.35); }
   .b-cuda { background: var(--cuda-bg); color: var(--cuda); border: 1px solid rgba(127, 163, 196, 0.35); }
+  .b-arc { background: var(--arc-bg); color: var(--arc); border: 1px solid rgba(95, 168, 160, 0.35); }
   .b-rose { background: var(--rose-bg); color: var(--rose); }
   .b-muted { background: rgba(130, 146, 166, 0.12); color: var(--muted); }
 
@@ -272,6 +275,7 @@
   }
   .node-card.cuda::before { background: var(--cuda); }
   .node-card.rocm::before { background: var(--hip); }
+  .node-card.arc::before { background: var(--arc); }
   .node-card.load-light::before,
   .node-card.load-med::before,
   .node-card.load-high::before {
@@ -288,10 +292,16 @@
   .node-card.rocm.load-high::before {
     background-image: linear-gradient(90deg, #6B2E1B 0%, #D95B32 35%, #EDE7DA 50%, #D95B32 65%, #6B2E1B 100%);
   }
+  .node-card.arc.load-light::before,
+  .node-card.arc.load-med::before,
+  .node-card.arc.load-high::before {
+    background-image: linear-gradient(90deg, #274D49 0%, #5FA8A0 35%, #EDE7DA 50%, #5FA8A0 65%, #274D49 100%);
+  }
   .node-card.load-light::before { animation: railSweep 3.2s linear infinite; }
   .node-card.load-med::before { animation: railSweep 1.6s linear infinite; }
   .node-card.load-high::before { animation: railSweep 0.85s linear infinite; box-shadow: 0 0 12px rgba(217, 91, 50, 0.35); }
   .node-card.cuda.load-high::before { box-shadow: 0 0 12px rgba(127, 163, 196, 0.38); }
+  .node-card.arc.load-high::before { box-shadow: 0 0 12px rgba(95, 168, 160, 0.38); }
   @keyframes railSweep {
     0% { background-position: 200% 0; }
     100% { background-position: -20% 0; }
@@ -316,6 +326,7 @@
   .util-bar:nth-child(4) { height: 12px; }
   .util-bar.on.cuda { background: var(--cuda); }
   .util-bar.on.rocm { background: var(--hip); }
+  .util-bar.on.arc { background: var(--arc); }
   .util-bar.on { background: var(--cream); }
   .load-light .util-bar.on { animation: barPulse 2.4s ease-in-out infinite; }
   .load-med .util-bar.on { animation: barPulse 1.3s ease-in-out infinite; }
@@ -392,6 +403,7 @@
   .pip { width: 7px; height: 11px; border-radius: 2px; border: 1px solid #3A495E; }
   .pip.used.cuda { background: var(--cuda); border-color: var(--cuda); }
   .pip.used.rocm { background: var(--hip); border-color: var(--hip); }
+  .pip.used.arc { background: var(--arc); border-color: var(--arc); }
 
   .lease-box {
     background: var(--rose-bg);
@@ -703,10 +715,12 @@
       const dotCls = n.health === 'healthy' ? '' : (n.health === 'draining' || n.health === 'suspect' ? 'warn' : 'off');
       const gpus = n.gpus || [];
       const backend = (gpus[0] && gpus[0].backend) ? gpus[0].backend.toLowerCase() : '';
-      const archCls = backend === 'cuda' ? 'cuda' : (backend === 'rocm' ? 'rocm' : '');
+      const archCls = backend === 'cuda' ? 'cuda' : (backend === 'rocm' ? 'rocm' : ((backend === 'vulkan' || backend === 'sycl') ? 'arc' : ''));
       const archBadge = backend === 'cuda'
         ? '<span class="badge b-cuda">CUDA</span>'
-        : (backend === 'rocm' ? '<span class="badge b-hip">ROCm HIP</span>' : '');
+        : (backend === 'rocm' ? '<span class="badge b-hip">ROCm HIP</span>'
+        : (backend === 'vulkan' ? '<span class="badge b-arc">Arc Vulkan</span>'
+        : (backend === 'sycl' ? '<span class="badge b-arc">Arc SYCL</span>' : '')));
       const foreignBusy = gpus.some(g => g.foreign_busy);
       const hasTelemetry = gpus.some(g => (g.vram_used_gb || 0) > 0.2 || (g.util_pct || 0) > 0 || (g.temp_c || 0) > 0 || (g.power_w || 0) > 0);
 

@@ -425,3 +425,49 @@ func TestNormalizePCI(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeIntelGPU(t *testing.T) {
+	sys := t.TempDir()
+	// Card 0: Intel iGPU (small resource2 < 1 GiB) -> must be skipped.
+	igpuDev := filepath.Join(sys, "class", "drm", "card0", "device")
+	writeFile(t, filepath.Join(igpuDev, "vendor"), "0x8086\n")
+	writeFile(t, filepath.Join(igpuDev, "device"), "0x4680\n")
+	writeFile(t, filepath.Join(igpuDev, "uevent"), "PCI_SLOT_NAME=0000:00:02.0\n")
+	writeFile(t, filepath.Join(igpuDev, "resource2"), "tiny")
+
+	// Card 1: Intel Arc A770 16GB (0x56a0, 16 GiB sparse resource2 BAR).
+	arcCard := filepath.Join(sys, "class", "drm", "card1")
+	arcDev := filepath.Join(arcCard, "device")
+	writeFile(t, filepath.Join(arcDev, "vendor"), "0x8086\n")
+	writeFile(t, filepath.Join(arcDev, "device"), "0x56a0\n")
+	writeFile(t, filepath.Join(arcDev, "uevent"), "DRIVER=i915\nPCI_SLOT_NAME=0000:08:00.0\n")
+	writeFile(t, filepath.Join(arcCard, "gt_act_freq_mhz"), "1200\n")
+	writeFile(t, filepath.Join(arcCard, "gt_RP0_freq_mhz"), "2400\n")
+	writeFile(t, filepath.Join(arcDev, "hwmon", "hwmon1", "temp1_input"), "48000\n")
+	writeFile(t, filepath.Join(arcDev, "hwmon", "hwmon1", "power1_average"), "38000000\n")
+	res2 := filepath.Join(arcDev, "resource2")
+	f, err := os.Create(res2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(16 * gib); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	gpus, err := ProbeIntelGPU(ProbeConfig{SysfsRoot: sys})
+	if err != nil {
+		t.Fatalf("ProbeIntelGPU: %v", err)
+	}
+	if len(gpus) != 1 {
+		t.Fatalf("expected 1 discrete Intel GPU, got %+v", gpus)
+	}
+	g := gpus[0]
+	if g.PCIAddr != "0000:08:00.0" || g.Name != "Intel Arc A770" || g.Backend != "vulkan" || g.BackendIndex != 0 {
+		t.Fatalf("unexpected Intel GPU metadata: %+v", g)
+	}
+	if g.VRAMTotalGB != 16 || g.TempC != 48 || g.PowerW != 38 || g.UtilPct != 50 {
+		t.Fatalf("unexpected Intel GPU telemetry: %+v", g)
+	}
+}
