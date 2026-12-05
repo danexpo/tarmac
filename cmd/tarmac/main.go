@@ -8,7 +8,7 @@ import (
 	"github.com/danexpo/tarmac/internal/config"
 )
 
-const version = "0.1.0-dev"
+const version = "0.2.0-dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -16,27 +16,52 @@ func main() {
 		os.Exit(2)
 	}
 
+	var err error
 	switch os.Args[1] {
 	case "version", "-v", "--version":
 		fmt.Printf("tarmac %s\n", version)
+		return
 	case "validate":
-		if err := runValidate(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "tarmac validate: %v\n", err)
-			os.Exit(1)
-		}
+		err = runValidate(os.Args[2:])
+	case "coordinator":
+		err = runCoordinator(os.Args[2:])
+	case "status":
+		err = runStatus(os.Args[2:])
+	case "explain":
+		err = runExplain(os.Args[2:])
+	case "budget":
+		err = runBudget(os.Args[2:])
+	case "pin":
+		err = runPin(os.Args[2:], false)
+	case "unpin":
+		err = runPin(os.Args[2:], true)
+	case "drain":
+		err = runDrain(os.Args[2:], false)
+	case "undrain":
+		err = runDrain(os.Args[2:], true)
+	case "reload":
+		err = runReload(os.Args[2:])
+	case "env":
+		err = runEnv(os.Args[2:])
 	case "help", "-h", "--help":
 		printUsage()
+		return
 	default:
-		fmt.Fprintf(os.Stderr, "tarmac: unknown or not-yet-implemented command %q\n\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "tarmac: unknown command %q\n\n", os.Args[1])
 		printUsage()
 		os.Exit(2)
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tarmac %s: %v\n", os.Args[1], err)
+		os.Exit(1)
 	}
 }
 
 func runValidate(args []string) error {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path to coordinator.yaml")
-	recipesDir := fs.String("recipes", "", "optional directory of node recipe YAML files")
+	recipesDir := fs.String("recipes", "", "optional directory of recipe YAML files (flat or <node-id>/*.yaml)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -51,12 +76,12 @@ func runValidate(args []string) error {
 	fmt.Printf("config ok: %d models, %d api keys\n", len(cfg.Models), len(cfg.APIKeys))
 
 	if *recipesDir != "" {
-		recipes, err := config.LoadRecipesDir(*recipesDir)
+		byNode, all, err := loadNodeRecipes(*recipesDir)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("recipes ok: %d recipes loaded from %s\n", len(recipes), *recipesDir)
-		warnings, err := config.VerifyGuaranteedEnvelopes(cfg, recipes)
+		fmt.Printf("recipes ok: %d recipes across %d node(s) in %s\n", len(all), len(byNode), *recipesDir)
+		warnings, err := config.VerifyGuaranteedEnvelopes(cfg, all)
 		if err != nil {
 			return err
 		}
@@ -71,10 +96,19 @@ func printUsage() {
 	fmt.Println(`tarmac — hardware-aware local LLM fleet router & scheduler
 
 Usage:
-  tarmac validate --config <coordinator.yaml> [--recipes <dir>]
+  tarmac coordinator --config <coordinator.yaml> [--recipes <dir>]
+  tarmac validate    --config <coordinator.yaml> [--recipes <dir>]
+  tarmac status      [--url URL] [--key-file PATH] [--json]
+  tarmac explain     <req-id> [--url URL] [--key-file PATH] [--json]
+  tarmac budget      --model <id> [--priority batch|agent|interactive]
+  tarmac pin         <model> <recipe|@node|recipe@node>
+  tarmac unpin       <model>
+  tarmac drain       <node-id>
+  tarmac undrain     <node-id>
+  tarmac reload
+  tarmac env claude  --config <coordinator.yaml> --model <id>
   tarmac version
 
-Planned commands (Milestones 1-2):
-  tarmac up | coordinator | agent
-  tarmac status | explain | lease | pin | drain | reload | env`)
+Planned (Milestone 2):
+  tarmac up | agent | lease`)
 }

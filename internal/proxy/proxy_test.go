@@ -1,0 +1,260 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/danexpo/tarmac/internal/config"
+	"github.com/danexpo/tarmac/internal/envelope"
+	"github.com/danexpo/tarmac/internal/scheduler"
+	"github.com/danexpo/tarmac/internal/types"
+)
+
+func setupProxyTest(t *testing.T, v100URL, pcURL string) (*Handler, *scheduler.Engine) {
+	t.Helper()
+	cfg := &config.CoordinatorConfig{
+		ClusterSecret: []byte("test-cluster-secret-for-proxy-tests"),
+		APIKeys: []config.APIKeySpec{
+			{
+				Name:            "claude-code",
+				Key:             "sk-test-claude",
+				Scope:           config.ScopeData,
+				DefaultPriority: types.PriorityAgent,
+				MaxPriority:     types.PriorityAgent,
+				AllowPin:        true,
+				AllowedModels:   []string{"*"},
+			},
+		},
+		Models: map[string]types.ModelSpec{
+			"qwen4": {
+				ID:           "qwen4",
+				DisplayName:  "Qwen4 35B-A3B",
+				Listed:       true,
+				Guaranteed:   types.Envelope{Context: 131072, Vision: true, Tools: true},
+				QualityOrder: []string{"qwen4-v100", "qwen4-pc"},
+			},
+		},
+	}
+	store := config.NewStore(cfg)
+
+	now := time.Now()
+	st := scheduler.NewFleetState(now)
+	st.Models = cfg.Models
+	st.Nodes["svr6800k"] = &types.NodeState{
+		ID:            "svr6800k",
+		Health:        types.NodeHealthy,
+		LastHeartbeat: now,
+		AvailableRecipes: map[string]types.RecipeSpec{
+			"qwen4-v100": {
+				Name:         "qwen4-v100",
+				Model:        "qwen4",
+				Capabilities: types.RecipeCapabilities{Context: 262144, Vision: true, Tools: true, Slots: 2},
+				Priors:       types.RecipePriors{ColdLoadS: 10, PrefillTPS: 6000, DecodeTPS: 280},
+				Protocol:     types.ProtocolSpec{Adapter: "llm-api", Upstream: v100URL},
+			},
+		},
+		Instances: map[string]*types.InstanceState{
+			"inst_v100": {
+				ID: "inst_v100", NodeID: "svr6800k", Recipe: "qwen4-v100", Model: "qwen4",
+				Status: types.InstanceReady, SlotsTotal: 2, LastUsed: now,
+			},
+		},
+	}
+	st.Nodes["5900xoma"] = &types.NodeState{
+		ID:            "5900xoma",
+		Health:        types.NodeHealthy,
+		LastHeartbeat: now,
+		AvailableRecipes: map[string]types.RecipeSpec{
+			"qwen4-pc": {
+				Name:         "qwen4-pc",
+				Model:        "qwen4",
+				Capabilities: types.RecipeCapabilities{Context: 131072, Vision: true, Tools: true, Slots: 1},
+				Priors:       types.RecipePriors{ColdLoadS: 6, PrefillTPS: 2000, DecodeTPS: 200},
+				Protocol:     types.ProtocolSpec{Adapter: "llm-api", Upstream: pcURL},
+			},
+		},
+		Instances: map[string]*types.InstanceState{
+			"inst_pc": {
+				ID: "inst_pc", NodeID: "5900xoma", Recipe: "qwen4-pc", Model: "qwen4",
+				Status: types.InstanceReady, SlotsTotal: 1, LastUsed: now,
+			},
+		},
+	}
+
+	eng := scheduler.NewEngine(st, scheduler.DefaultPolicy())
+	eng.UseRealClock(true)
+	h := NewHandler(store, eng, envelope.NewRatioCalibrator())
+	return h, eng
+}
+
+func TestOpenAIStreamingAndUsageCalibration(t *testing.T) {
+	v100 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Errorf("upstream should not receive client Tarmac Authorization header")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n")
+		flusher.Flush()
+		time.Sleep(15 * time.Millisecond)
+		fmt.Fprint(w, "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer v100.Close()
+
+	h, eng := setupProxyTest(t, v100.URL, "http://127.0.0.1:1")
+	srv := httptest.NewServer(h.HandleLLM(types.ProtocolOpenAIChat))
+	defer srv.Close()
+
+	body := `{"model":"qwen4","stream":true,"messages":[{"role":"user","content":"say hello"}]}`
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer sk-test-claude")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(data))
+	}
+	if resp.Header.Get("X-Tarmac-Node") != "svr6800k" || resp.Header.Get("X-Tarmac-Recipe") != "qwen4-v100" {
+		t.Fatalf("unexpected routing headers: node=%q recipe=%q", resp.Header.Get("X-Tarmac-Node"), resp.Header.Get("X-Tarmac-Recipe"))
+	}
+	if !strings.Contains(string(data), "Hello") {
+		t.Fatalf("missing streamed content: %s", string(data))
+	}
+
+	reqID := resp.Header.Get("X-Tarmac-Request-Id")
+	if _, ok := eng.Explain(reqID); !ok {
+		t.Fatalf("expected ExplainRecord stored for %q", reqID)
+	}
+}
+
+func TestFirstByteFailoverQuarantinesBadUpstream(t *testing.T) {
+	var v100Calls atomic.Int32
+	v100 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v100Calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer v100.Close()
+
+	pc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","usage":{"input_tokens":50,"output_tokens":20}}`))
+	}))
+	defer pc.Close()
+
+	h, _ := setupProxyTest(t, v100.URL, pc.URL)
+	srv := httptest.NewServer(h.HandleLLM(types.ProtocolAnthropicMessages))
+	defer srv.Close()
+
+	body := `{"model":"qwen4","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}`
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/messages", strings.NewReader(body))
+	req.Header.Set("x-api-key", "sk-test-claude")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 200 after failover, got %d: %s", resp.StatusCode, string(b))
+	}
+	if resp.Header.Get("X-Tarmac-Node") != "5900xoma" {
+		t.Fatalf("expected failover to 5900xoma, got %q", resp.Header.Get("X-Tarmac-Node"))
+	}
+	if v100Calls.Load() != 1 {
+		t.Fatalf("expected v100 tried once before quarantine, got %d", v100Calls.Load())
+	}
+}
+
+func TestClientDisconnectCancelsUpstreamAndFreesSlot(t *testing.T) {
+	upCancelled := make(chan struct{}, 1)
+	v100 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body) // real inference servers read the prompt body before prefill
+		<-r.Context().Done()
+		upCancelled <- struct{}{}
+	}))
+	defer v100.Close()
+
+	h, eng := setupProxyTest(t, v100.URL, "http://127.0.0.1:1")
+	srv := httptest.NewServer(h.HandleLLM(types.ProtocolOpenAIChat))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"qwen4","messages":[{"role":"user","content":"long prefill"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-test-claude")
+
+	_, _ = http.DefaultClient.Do(req)
+
+	select {
+	case <-upCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream request was not cancelled when client disconnected")
+	}
+
+	// Wait briefly for server goroutine to release slot and ensure healthy upstream was NOT quarantined!
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := eng.StatusSnapshot()
+		if snap.Active == 0 {
+			for _, n := range snap.Nodes {
+				for _, inst := range n.Instances {
+					if inst.Quarantined {
+						t.Fatalf("client disconnect must NOT quarantine healthy instance %s", inst.ID)
+					}
+				}
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected active requests to drop to 0 after disconnect, got %d", eng.StatusSnapshot().Active)
+}
+
+func TestStatefulResponsesRejectedAndAnthropicErrorShape(t *testing.T) {
+	h, _ := setupProxyTest(t, "http://127.0.0.1:1", "http://127.0.0.1:1")
+
+	// 1) OpenAI Responses with previous_response_id -> 400
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
+		strings.NewReader(`{"model":"qwen4","previous_response_id":"resp_123","input":"hi"}`))
+	req.Header.Set("Authorization", "Bearer sk-test-claude")
+	h.HandleLLM(types.ProtocolOpenAIResponses)(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for stateful /v1/responses, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2) Unknown model on Anthropic endpoint -> native Anthropic error JSON
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"does-not-exist","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`))
+	req2.Header.Set("x-api-key", "sk-test-claude")
+	h.HandleLLM(types.ProtocolAnthropicMessages)(rec2, req2)
+	if rec2.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rec2.Code)
+	}
+	var anthErr map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &anthErr); err != nil || anthErr["type"] != "error" {
+		t.Fatalf("expected Anthropic error shape {type:error}, got: %s", rec2.Body.String())
+	}
+}

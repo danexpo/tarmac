@@ -59,8 +59,10 @@ type Engine struct {
 	mu           sync.Mutex
 	state        *FleetState
 	policy       Policy
+	realClock    bool
 	active       map[string]*activeReq // keyed by req.ID
 	queue        []queuedReq
+	waiters      map[string]chan types.Plan
 	explainRing  []types.ExplainRecord
 	explainIndex map[string]types.ExplainRecord
 	explainCap   int
@@ -69,15 +71,32 @@ type Engine struct {
 
 // NewEngine creates a thread-safe coordinator scheduling engine.
 func NewEngine(state *FleetState, pol Policy) *Engine {
+	realClock := false
 	if state == nil {
 		state = NewFleetState(time.Now())
+		realClock = true
 	}
 	return &Engine{
 		state:        state,
 		policy:       pol,
+		realClock:    realClock,
 		active:       make(map[string]*activeReq),
+		waiters:      make(map[string]chan types.Plan),
 		explainIndex: make(map[string]types.ExplainRecord),
 		explainCap:   500,
+	}
+}
+
+// UseRealClock switches the engine to always sample time.Now() on every operation.
+func (e *Engine) UseRealClock(enabled bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.realClock = enabled
+}
+
+func (e *Engine) tickNowLocked() {
+	if e.realClock {
+		e.state.Now = time.Now()
 	}
 }
 
@@ -97,6 +116,7 @@ func (e *Engine) Submit(req types.Request) types.Plan {
 }
 
 func (e *Engine) submitLocked(req types.Request, enqueueIfQueued bool) types.Plan {
+	e.tickNowLocked()
 	if !req.Arrival.IsZero() && req.Arrival.After(e.state.Now) {
 		e.state.Now = req.Arrival
 	}
@@ -114,16 +134,36 @@ func (e *Engine) submitLocked(req types.Request, enqueueIfQueued bool) types.Pla
 		e.reserveStartLocked(plan)
 		// Queue this request until MarkInstanceReady transitions the new instance to ready.
 		if enqueueIfQueued {
-			e.queue = append(e.queue, queuedReq{req: req, queuedAt: e.state.Now})
+			e.enqueueLocked(req)
 		}
 
 	case types.ActionQueue:
 		if enqueueIfQueued {
-			e.queue = append(e.queue, queuedReq{req: req, queuedAt: e.state.Now})
+			e.enqueueLocked(req)
 		}
 	}
 
 	return plan
+}
+
+func (e *Engine) enqueueLocked(req types.Request) {
+	e.queue = append(e.queue, queuedReq{req: req, queuedAt: e.state.Now})
+	if req.ID != "" {
+		if _, exists := e.waiters[req.ID]; !exists {
+			e.waiters[req.ID] = make(chan types.Plan, 1)
+		}
+	}
+}
+
+func (e *Engine) notifyWaiterLocked(reqID string, plan types.Plan) {
+	if ch, ok := e.waiters[reqID]; ok {
+		select {
+		case ch <- plan:
+		default:
+		}
+		// Leave the buffered channel in e.waiters until Wait() consumes it (or CancelQueued removes it)
+		// so a Complete() racing ahead of Wait() never loses the dispatched plan.
+	}
 }
 
 func (e *Engine) reserveWarmSlotLocked(req types.Request, plan types.Plan) {
@@ -612,6 +652,7 @@ func (e *Engine) drainQueueLocked() []types.Plan {
 		switch plan.Action {
 		case types.ActionRoute:
 			dispatched = append(dispatched, plan)
+			e.notifyWaiterLocked(item.req.ID, plan)
 		case types.ActionStartAndRoute:
 			// Start triggered; keep request queued until instance reports ready.
 			dispatched = append(dispatched, plan)
@@ -620,6 +661,7 @@ func (e *Engine) drainQueueLocked() []types.Plan {
 			remaining = append(remaining, item)
 		case types.ActionReject:
 			dispatched = append(dispatched, plan)
+			e.notifyWaiterLocked(item.req.ID, plan)
 		}
 	}
 	e.queue = remaining

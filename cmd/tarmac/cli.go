@@ -1,0 +1,353 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/danexpo/tarmac/internal/config"
+	"github.com/danexpo/tarmac/internal/envelope"
+	"github.com/danexpo/tarmac/internal/scheduler"
+	"github.com/danexpo/tarmac/internal/types"
+)
+
+type cliClient struct {
+	baseURL string
+	token   string
+	http    *http.Client
+}
+
+func newCLIClient(rawURL, keyFile string) (*cliClient, error) {
+	if rawURL == "" {
+		rawURL = os.Getenv("TARMAC_URL")
+	}
+	if rawURL == "" {
+		rawURL = "http://127.0.0.1:8090"
+	}
+	rawURL = strings.TrimRight(rawURL, "/")
+
+	token := strings.TrimSpace(os.Getenv("TARMAC_KEY"))
+	if keyFile != "" {
+		b, err := os.ReadFile(keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("read key file: %w", err)
+		}
+		token = strings.TrimSpace(string(b))
+	} else if kf := os.Getenv("TARMAC_KEY_FILE"); token == "" && kf != "" {
+		b, err := os.ReadFile(kf)
+		if err != nil {
+			return nil, fmt.Errorf("read TARMAC_KEY_FILE: %w", err)
+		}
+		token = strings.TrimSpace(string(b))
+	}
+
+	return &cliClient{
+		baseURL: rawURL,
+		token:   token,
+		http:    &http.Client{Timeout: 10 * time.Second},
+	}, nil
+}
+
+func (c *cliClient) doJSON(method, path string, reqBody any, dst any) error {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		b, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, c.baseURL+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	if dst != nil {
+		return json.Unmarshal(data, dst)
+	}
+	return nil
+}
+
+func runStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	u := fs.String("url", "", "coordinator URL (default $TARMAC_URL or http://127.0.0.1:8090)")
+	kf := fs.String("key-file", "", "API key file (default $TARMAC_KEY_FILE)")
+	asJSON := fs.Bool("json", false, "output raw JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	c, err := newCLIClient(*u, *kf)
+	if err != nil {
+		return err
+	}
+	var snap scheduler.StatusSnapshot
+	if err := c.doJSON(http.MethodGet, "/v1/tarmac/status", nil, &snap); err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(snap)
+	}
+
+	fmt.Printf("tarmac  active=%d  queued=%d  nodes=%d\n", snap.Active, snap.QueueLen, len(snap.Nodes))
+	if len(snap.Pins) > 0 {
+		fmt.Print("pins:")
+		for m, p := range snap.Pins {
+			fmt.Printf("  %s->%s@%s", m, p.Recipe, p.NodeID)
+		}
+		fmt.Println()
+	}
+	for _, n := range snap.Nodes {
+		fmt.Printf("\n== %s [%s]", n.ID, n.Health)
+		if n.Host.RAMTotalGB > 0 {
+			fmt.Printf("  RAM %.1f/%.1f GB avail", n.Host.RAMAvailGB, n.Host.RAMTotalGB)
+		}
+		fmt.Println()
+		for _, g := range n.GPUs {
+			extra := ""
+			if g.ForeignBusy {
+				extra = " FOREIGN-BUSY"
+			}
+			fmt.Printf("  GPU %-12s %-14s VRAM %4.1f/%4.1f GB  %3d%%  %4.0fC  %4.0fW%s\n",
+				g.PCIAddr, g.Name, g.VRAMUsedGB, g.VRAMTotalGB, g.UtilPct, g.TempC, g.PowerW, extra)
+		}
+		if len(n.Instances) == 0 {
+			fmt.Println("  (no running instances)")
+		} else {
+			tw := tabwriter.NewWriter(os.Stdout, 2, 2, 2, ' ', 0)
+			fmt.Fprintln(tw, "  RECIPE\tMODEL\tSTATE\tSLOTS\tDEC t/s\tPRE t/s\tCACHE")
+			for _, inst := range n.Instances {
+				state := string(inst.Status)
+				if inst.Quarantined {
+					state += "!"
+				}
+				fmt.Fprintf(tw, "  %s\t%s\t%s\t%d/%d\t%.1f\t%.0f\t%d\n",
+					inst.Recipe, inst.Model, state, inst.InFlight, inst.SlotsTotal, inst.DecodeTPS, inst.PrefillTPS, inst.CachedSessions)
+			}
+			_ = tw.Flush()
+		}
+		for _, l := range n.Leases {
+			fmt.Printf("  LEASE %s (%s) owner=%s gpus=%v\n", l.ID, l.Purpose, l.Owner, l.AllocatedGPUs)
+		}
+	}
+	return nil
+}
+
+func runExplain(args []string) error {
+	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	u := fs.String("url", "", "coordinator URL")
+	kf := fs.String("key-file", "", "API key file")
+	asJSON := fs.Bool("json", false, "output raw JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: tarmac explain <req-id>")
+	}
+	c, err := newCLIClient(*u, *kf)
+	if err != nil {
+		return err
+	}
+	var rec types.ExplainRecord
+	if err := c.doJSON(http.MethodGet, "/v1/tarmac/explain/"+url.PathEscape(fs.Arg(0)), nil, &rec); err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rec)
+	}
+	fmt.Printf("request=%s model=%s priority=%s action=%s chosen=%s/%s sticky_kept=%v\n",
+		rec.RequestID, rec.ResolvedModel, rec.Priority, rec.Action, rec.ChosenNode, rec.ChosenRecipe, rec.StickyKept)
+	fmt.Printf("reason: %s\n\n", rec.Reason)
+
+	tw := tabwriter.NewWriter(os.Stdout, 2, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "NODE\tRECIPE\tELIG\tWARM\tCACHED\tQUEUE\tLOAD\tPRE\tDEC\tEVICT\tSCORE\tNOTE")
+	for _, cand := range rec.Candidates {
+		note := cand.RejectReason
+		if note == "" && len(cand.EvictVictims) > 0 {
+			note = fmt.Sprintf("evict=%v", cand.EvictVictims)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%v\t%v\t%d\t%.1fs\t%.1fs\t%.1fs\t%.1fs\t%.1fs\t%.1fs\t%s\n",
+			cand.NodeID, cand.Recipe, cand.Eligible, cand.Warm, cand.CachedTokens,
+			cand.QueueWaitS, cand.LoadS, cand.PrefillS, cand.DecodeS, cand.EvictCostS, cand.TotalScoreS, note)
+	}
+	return tw.Flush()
+}
+
+func runBudget(args []string) error {
+	fs := flag.NewFlagSet("budget", flag.ContinueOnError)
+	u := fs.String("url", "", "coordinator URL")
+	kf := fs.String("key-file", "", "API key file")
+	model := fs.String("model", "", "logical model ID")
+	prio := fs.String("priority", "batch", "priority class (batch|agent|interactive)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *model == "" && fs.NArg() > 0 {
+		*model = fs.Arg(0)
+	}
+	if *model == "" {
+		return fmt.Errorf("usage: tarmac budget --model <id> [--priority batch]")
+	}
+	c, err := newCLIClient(*u, *kf)
+	if err != nil {
+		return err
+	}
+	var rep scheduler.BudgetReport
+	q := fmt.Sprintf("/v1/tarmac/budget?model=%s&priority=%s", url.QueryEscape(*model), url.QueryEscape(*prio))
+	if err := c.doJSON(http.MethodGet, q, nil, &rep); err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(rep)
+}
+
+func runPin(args []string, unpin bool) error {
+	name := "pin"
+	if unpin {
+		name = "unpin"
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	u := fs.String("url", "", "coordinator URL")
+	kf := fs.String("key-file", "", "API key file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	c, err := newCLIClient(*u, *kf)
+	if err != nil {
+		return err
+	}
+	if unpin {
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: tarmac unpin <model>")
+		}
+		return c.doJSON(http.MethodDelete, "/v1/tarmac/pins/"+url.PathEscape(fs.Arg(0)), nil, nil)
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("usage: tarmac pin <model> <recipe|@node|recipe@node>")
+	}
+	node, recipe, err := envelope.ParsePin(fs.Arg(1))
+	if err != nil {
+		return err
+	}
+	return c.doJSON(http.MethodPost, "/v1/tarmac/pins", map[string]string{
+		"model":  fs.Arg(0),
+		"node":   node,
+		"recipe": recipe,
+	}, nil)
+}
+
+func runDrain(args []string, undrain bool) error {
+	name := "drain"
+	action := "drain"
+	if undrain {
+		name = "undrain"
+		action = "undrain"
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	u := fs.String("url", "", "coordinator URL")
+	kf := fs.String("key-file", "", "API key file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: tarmac %s <node-id>", name)
+	}
+	c, err := newCLIClient(*u, *kf)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(http.MethodPost, fmt.Sprintf("/v1/tarmac/nodes/%s/%s", url.PathEscape(fs.Arg(0)), action), nil, nil)
+}
+
+func runReload(args []string) error {
+	fs := flag.NewFlagSet("reload", flag.ContinueOnError)
+	u := fs.String("url", "", "coordinator URL")
+	kf := fs.String("key-file", "", "API key file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	c, err := newCLIClient(*u, *kf)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(http.MethodPost, "/v1/tarmac/reload", nil, nil)
+}
+
+// runEnv outputs shell environment exports for coding agents (e.g., `eval "$(tarmac env claude --config ... --model qwen4)"`)
+// derived from the logical model's guaranteed envelope so scripts never hardcode window tables.
+func runEnv(args []string) error {
+	if len(args) < 1 || args[0] != "claude" {
+		return fmt.Errorf("usage: tarmac env claude --config <coordinator.yaml> --model <id>")
+	}
+	fs := flag.NewFlagSet("env claude", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to coordinator.yaml")
+	model := fs.String("model", "", "logical model ID or alias")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *cfgPath == "" || *model == "" {
+		return fmt.Errorf("--config and --model are required")
+	}
+	cfg, err := config.LoadCoordinatorConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	rm, ok := config.ResolveModel(cfg, *model)
+	if !ok {
+		return fmt.Errorf("unknown model %q", *model)
+	}
+
+	ctxTokens := rm.Envelope.Context
+	maxOut := 24576
+	if ctxTokens >= 262144 {
+		maxOut = 32768
+	}
+	if maxOut > ctxTokens/3 {
+		maxOut = ctxTokens / 3
+	}
+
+	fmt.Printf("export ANTHROPIC_MODEL=%q\n", *model)
+	fmt.Printf("export CLAUDE_CODE_MAX_CONTEXT_TOKENS=%d\n", ctxTokens)
+	fmt.Printf("export CLAUDE_CODE_MAX_OUTPUT_TOKENS=%d\n", maxOut)
+	if ctxTokens >= 120000 {
+		// Leave margin for one turn's tool output + max output below hard context limit.
+		compact := ctxTokens - maxOut - 6000
+		if compact >= 100000 {
+			fmt.Printf("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=%d\n", compact)
+		} else {
+			fmt.Println("unset CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+		}
+	} else {
+		fmt.Println("unset CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+	}
+	return nil
+}

@@ -184,6 +184,9 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 				if reservedForInteractive <= 0 {
 					reservedForInteractive = recipe.Capabilities.InteractiveReservedSlots
 				}
+				if reservedForInteractive >= slotsTotal {
+					reservedForInteractive = maxInt(0, slotsTotal-1)
+				}
 
 				allowedSlots := slotsTotal
 				if effPriority == types.PriorityBatch && reservedForInteractive > 0 {

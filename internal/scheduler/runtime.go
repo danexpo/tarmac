@@ -1,0 +1,505 @@
+package scheduler
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/danexpo/tarmac/internal/types"
+)
+
+// StatusSnapshot is a safe, JSON-serializable view of live cluster state for /v1/tarmac/status.
+type StatusSnapshot struct {
+	Timestamp time.Time              `json:"timestamp"`
+	QueueLen  int                    `json:"queue_len"`
+	Active    int                    `json:"active_requests"`
+	Pins      map[string]PinOverride `json:"pins,omitempty"`
+	Nodes     []NodeStatusSummary    `json:"nodes"`
+}
+
+// NodeStatusSummary summarizes one node's live state for operators and API clients.
+type NodeStatusSummary struct {
+	ID        string                  `json:"id"`
+	Health    types.NodeHealth        `json:"health"`
+	DataAddr  string                  `json:"data_addr,omitempty"`
+	Host      types.HostState         `json:"host"`
+	GPUs      []types.GPUState        `json:"gpus,omitempty"`
+	Instances []InstanceStatusSummary `json:"instances,omitempty"`
+	Leases    []types.LeaseState      `json:"leases,omitempty"`
+	Recipes   []string                `json:"available_recipes,omitempty"`
+}
+
+// InstanceStatusSummary summarizes one running engine instance.
+type InstanceStatusSummary struct {
+	ID             string               `json:"id"`
+	Recipe         string               `json:"recipe"`
+	Model          string               `json:"model,omitempty"`
+	Service        string               `json:"service,omitempty"`
+	Status         types.InstanceStatus `json:"status"`
+	Upstream       string               `json:"upstream,omitempty"`
+	AllocatedGPUs  []string             `json:"allocated_gpus,omitempty"`
+	InFlight       int                  `json:"in_flight"`
+	SlotsTotal     int                  `json:"slots_total"`
+	DecodeTPS      float64              `json:"decode_tps"`
+	PrefillTPS     float64              `json:"prefill_tps"`
+	CachedSessions int                  `json:"cached_sessions"`
+	Quarantined    bool                 `json:"quarantined,omitempty"`
+}
+
+// Wait blocks until a queued request is dispatched (ActionRoute or ActionReject) or ctx is cancelled.
+// On cancellation, the request is cleanly removed from the global queue.
+func (e *Engine) Wait(ctx context.Context, reqID string) (types.Plan, error) {
+	e.mu.Lock()
+	ch, ok := e.waiters[reqID]
+	e.mu.Unlock()
+	if !ok {
+		return types.Plan{}, fmt.Errorf("request %q is not queued", reqID)
+	}
+
+	select {
+	case plan := <-ch:
+		e.mu.Lock()
+		delete(e.waiters, reqID)
+		e.mu.Unlock()
+		return plan, nil
+	case <-ctx.Done():
+		e.CancelQueued(reqID)
+		return types.Plan{}, ctx.Err()
+	}
+}
+
+// CancelQueued removes a waiting request from the global queue (e.g. on client disconnect).
+func (e *Engine) CancelQueued(reqID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	delete(e.waiters, reqID)
+	for i, item := range e.queue {
+		if item.req.ID == reqID {
+			e.queue = append(e.queue[:i], e.queue[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// UpdateModels atomically swaps logical model definitions (used on config hot-reload).
+func (e *Engine) UpdateModels(models map[string]types.ModelSpec) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	copied := make(map[string]types.ModelSpec, len(models))
+	for k, v := range models {
+		copied[k] = v
+	}
+	e.state.Models = copied
+}
+
+// SetPolicy updates scheduler tuning parameters live (used on config hot-reload).
+func (e *Engine) SetPolicy(pol Policy) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.policy = pol
+}
+
+// UpsertNode registers or updates a node's static topology and available recipes without clobbering
+// coordinator-owned in-flight counts, active leases, or session LRUs.
+func (e *Engine) UpsertNode(node *types.NodeState) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.tickNowLocked()
+
+	existing, ok := e.state.Nodes[node.ID]
+	if !ok {
+		if node.Health == "" {
+			node.Health = types.NodeOffline
+		}
+		if node.Instances == nil {
+			node.Instances = make(map[string]*types.InstanceState)
+		}
+		if node.Leases == nil {
+			node.Leases = make(map[string]*types.LeaseState)
+		}
+		if node.PendingReservations == nil {
+			node.PendingReservations = make(map[string]*types.Reservation)
+		}
+		if node.AvailableRecipes == nil {
+			node.AvailableRecipes = make(map[string]types.RecipeSpec)
+		}
+		e.state.Nodes[node.ID] = node
+		return
+	}
+
+	if node.Health != "" && existing.Health != types.NodeDraining {
+		existing.Health = node.Health
+	}
+	if node.DataAddr != "" {
+		existing.DataAddr = node.DataAddr
+	}
+	existing.LastHeartbeat = e.state.Now
+	if node.Host.RAMTotalGB > 0 {
+		existing.Host = node.Host
+	}
+	if len(node.GPUs) > 0 {
+		existing.GPUs = append([]types.GPUState(nil), node.GPUs...)
+	}
+	if node.AvailableRecipes != nil {
+		existing.AvailableRecipes = node.AvailableRecipes
+	}
+}
+
+// SetNodeHealth updates a node's health (preserving NodeDraining unless explicitly changed via UndrainNode).
+func (e *Engine) SetNodeHealth(nodeID string, health types.NodeHealth) []types.Plan {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.tickNowLocked()
+
+	node, ok := e.state.Nodes[nodeID]
+	if !ok {
+		return nil
+	}
+	if node.Health == types.NodeDraining && health == types.NodeHealthy {
+		return nil
+	}
+	prev := node.Health
+	node.Health = health
+	if health == types.NodeHealthy {
+		node.LastHeartbeat = e.state.Now
+	}
+	if prev != types.NodeHealthy && health == types.NodeHealthy {
+		return e.drainQueueLocked()
+	}
+	return nil
+}
+
+// DrainNode marks a node draining so no new requests are routed to it while in-flight turns finish.
+func (e *Engine) DrainNode(nodeID string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	node, ok := e.state.Nodes[nodeID]
+	if !ok {
+		return fmt.Errorf("unknown node %q", nodeID)
+	}
+	node.Health = types.NodeDraining
+	return nil
+}
+
+// UndrainNode returns a draining node to healthy and dispatches any queued work.
+func (e *Engine) UndrainNode(nodeID string) ([]types.Plan, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.tickNowLocked()
+
+	node, ok := e.state.Nodes[nodeID]
+	if !ok {
+		return nil, fmt.Errorf("unknown node %q", nodeID)
+	}
+	node.Health = types.NodeHealthy
+	node.LastHeartbeat = e.state.Now
+	return e.drainQueueLocked(), nil
+}
+
+// SetPin pins a logical model to a node and/or recipe.
+func (e *Engine) SetPin(modelID string, pin PinOverride) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	target, ok := e.state.ResolveTarget(modelID)
+	if !ok {
+		return fmt.Errorf("unknown model %q", modelID)
+	}
+	e.state.Pins[target.ModelID] = pin
+	return nil
+}
+
+// ClearPin removes a logical model pin.
+func (e *Engine) ClearPin(modelID string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	target, ok := e.state.ResolveTarget(modelID)
+	if !ok {
+		return fmt.Errorf("unknown model %q", modelID)
+	}
+	delete(e.state.Pins, target.ModelID)
+	return nil
+}
+
+// ExternalSync holds live telemetry scraped from an external backend for SyncExternalInstance.
+type ExternalSync struct {
+	NodeID     string
+	InstanceID string
+	RecipeName string
+	Healthy    bool
+	NodeHealth types.NodeHealth
+	SlotsTotal int
+	DecodeTPS  float64
+	PrefillTPS float64
+	LastReused int
+	LastPrompt int
+	GPUs       []types.GPUState
+}
+
+// SyncExternalInstance reconciles live poller telemetry for an external backend without clobbering
+// coordinator-owned InFlight counters or SessionLRU entries.
+func (e *Engine) SyncExternalInstance(sync ExternalSync) []types.Plan {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.tickNowLocked()
+
+	node, ok := e.state.Nodes[sync.NodeID]
+	if !ok {
+		return nil
+	}
+	if node.Health != types.NodeDraining && sync.NodeHealth != "" {
+		node.Health = sync.NodeHealth
+	}
+	if sync.Healthy {
+		node.LastHeartbeat = e.state.Now
+	}
+	if len(sync.GPUs) > 0 {
+		node.GPUs = append([]types.GPUState(nil), sync.GPUs...)
+	}
+
+	recipe, hasRecipe := node.AvailableRecipes[sync.RecipeName]
+	inst, exists := node.Instances[sync.InstanceID]
+
+	if !sync.Healthy {
+		if exists && inst.InFlight == 0 {
+			inst.Status = types.InstanceFailed
+		}
+		return nil
+	}
+
+	becameReady := false
+	if !exists {
+		slots := sync.SlotsTotal
+		if slots <= 0 && hasRecipe {
+			slots = recipe.Capabilities.EffectiveSlots()
+		}
+		if slots <= 0 {
+			slots = 1
+		}
+		inst = &types.InstanceState{
+			ID:                       sync.InstanceID,
+			NodeID:                   sync.NodeID,
+			Recipe:                   sync.RecipeName,
+			Model:                    recipe.Model,
+			Service:                  recipe.Service,
+			Status:                   types.InstanceReady,
+			AllocatedGPUs:            append([]string(nil), recipe.Requires.Devices...),
+			AllocatedRAMGB:           recipe.Requires.RAMGB,
+			LoadedAt:                 e.state.Now,
+			LastUsed:                 e.state.Now,
+			SlotsTotal:               slots,
+			InteractiveReservedSlots: recipe.Capabilities.InteractiveReservedSlots,
+		}
+		node.Instances[sync.InstanceID] = inst
+		becameReady = true
+	} else {
+		if inst.Status != types.InstanceReady && inst.Status != types.InstanceDraining {
+			inst.Status = types.InstanceReady
+			becameReady = true
+		}
+		if sync.SlotsTotal > 0 {
+			inst.SlotsTotal = sync.SlotsTotal
+		}
+		inst.ConsecutiveFailures = 0
+		if !inst.QuarantinedUntil.IsZero() && e.state.Now.After(inst.QuarantinedUntil) {
+			inst.QuarantinedUntil = time.Time{}
+		}
+	}
+
+	// Blend observed telemetry speeds into concurrency-bucketed EWMA.
+	alpha := e.policy.EWMAAlpha
+	if alpha <= 0 || alpha > 1 {
+		alpha = 0.3
+	}
+	bucket := types.ConcurrencyBucket(maxInt(1, inst.InFlight))
+	if inst.Rates.DecodeTPS == nil {
+		inst.Rates.DecodeTPS = make(map[int]float64)
+	}
+	if inst.Rates.PrefillTPS == nil {
+		inst.Rates.PrefillTPS = make(map[int]float64)
+	}
+	if sync.DecodeTPS > 1 {
+		inst.Rates.DecodeTPS[bucket] = blendEWMA(inst.Rates.DecodeTPS[bucket], sync.DecodeTPS, alpha)
+	}
+	if sync.PrefillTPS > 10 {
+		inst.Rates.PrefillTPS[bucket] = blendEWMA(inst.Rates.PrefillTPS[bucket], sync.PrefillTPS, alpha)
+	}
+
+	if becameReady {
+		// Clear any pending reservation for this recipe.
+		for resID, res := range node.PendingReservations {
+			if res.Recipe == sync.RecipeName {
+				delete(node.PendingReservations, resID)
+			}
+		}
+		return e.drainQueueLocked()
+	}
+	return nil
+}
+
+// RecordFailure increments an instance's failure counter and quarantines it if threshold is reached
+// (or immediately when immediate=true, e.g., connection refused before first byte).
+func (e *Engine) RecordFailure(nodeID, instID string, quarantineFor time.Duration, immediate bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.tickNowLocked()
+
+	node := e.state.Nodes[nodeID]
+	if node == nil {
+		return
+	}
+	inst := node.Instances[instID]
+	if inst == nil {
+		return
+	}
+	inst.ConsecutiveFailures++
+	if immediate || inst.ConsecutiveFailures >= 3 {
+		if quarantineFor <= 0 {
+			quarantineFor = 30 * time.Second
+		}
+		inst.QuarantinedUntil = e.state.Now.Add(quarantineFor)
+	}
+}
+
+// UpstreamTarget returns the configured upstream URL and optional bearer key file for (nodeID, recipeName).
+func (e *Engine) UpstreamTarget(nodeID, recipeName string) (upstreamURL, keyFile string, ok bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	node := e.state.Nodes[nodeID]
+	if node == nil {
+		return "", "", false
+	}
+	recipe, exists := node.AvailableRecipes[recipeName]
+	if !exists || recipe.Protocol.Upstream == "" {
+		return "", "", false
+	}
+	return recipe.Protocol.Upstream, recipe.Protocol.UpstreamKeyFile, true
+}
+
+// UpstreamURL returns the configured upstream URL for (nodeID, recipeName).
+func (e *Engine) UpstreamURL(nodeID, recipeName string) (string, bool) {
+	u, _, ok := e.UpstreamTarget(nodeID, recipeName)
+	return u, ok
+}
+
+// ExportSticky returns a deep copy of sticky bindings and per-session output EWMAs for persistence.
+func (e *Engine) ExportSticky() (map[string]StickyBinding, map[string]float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	sticky := make(map[string]StickyBinding, len(e.state.Sticky))
+	for k, v := range e.state.Sticky {
+		sticky[k] = v
+	}
+	ewma := make(map[string]float64, len(e.state.SessionOutEWMA))
+	for k, v := range e.state.SessionOutEWMA {
+		ewma[k] = v
+	}
+	return sticky, ewma
+}
+
+// ImportSticky restores persisted sticky bindings and per-session output EWMAs on coordinator boot.
+func (e *Engine) ImportSticky(sticky map[string]StickyBinding, ewma map[string]float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	for k, v := range sticky {
+		e.state.Sticky[k] = v
+	}
+	for k, v := range ewma {
+		if v > 0 {
+			e.state.SessionOutEWMA[k] = v
+		}
+	}
+}
+
+// StatusSnapshot builds a complete read-only status snapshot of the fleet.
+func (e *Engine) StatusSnapshot() StatusSnapshot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.tickNowLocked()
+
+	pins := make(map[string]PinOverride, len(e.state.Pins))
+	for k, v := range e.state.Pins {
+		pins[k] = v
+	}
+
+	nodeIDs := make([]string, 0, len(e.state.Nodes))
+	for id := range e.state.Nodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Strings(nodeIDs)
+
+	nodes := make([]NodeStatusSummary, 0, len(nodeIDs))
+	for _, id := range nodeIDs {
+		n := e.state.Nodes[id]
+		recNames := make([]string, 0, len(n.AvailableRecipes))
+		for rn := range n.AvailableRecipes {
+			recNames = append(recNames, rn)
+		}
+		sort.Strings(recNames)
+
+		instIDs := make([]string, 0, len(n.Instances))
+		for iid := range n.Instances {
+			instIDs = append(instIDs, iid)
+		}
+		sort.Strings(instIDs)
+
+		insts := make([]InstanceStatusSummary, 0, len(instIDs))
+		for _, iid := range instIDs {
+			inst := n.Instances[iid]
+			rec := n.AvailableRecipes[inst.Recipe]
+			prefill, decode, _ := effectiveRates(rec, inst, maxInt(1, inst.InFlight))
+			quarantined := !inst.QuarantinedUntil.IsZero() && e.state.Now.Before(inst.QuarantinedUntil)
+			insts = append(insts, InstanceStatusSummary{
+				ID:             inst.ID,
+				Recipe:         inst.Recipe,
+				Model:          inst.Model,
+				Service:        inst.Service,
+				Status:         inst.Status,
+				Upstream:       rec.Protocol.Upstream,
+				AllocatedGPUs:  append([]string(nil), inst.AllocatedGPUs...),
+				InFlight:       inst.InFlight,
+				SlotsTotal:     inst.SlotsTotal,
+				DecodeTPS:      round2(decode),
+				PrefillTPS:     round2(prefill),
+				CachedSessions: len(inst.SessionLRU),
+				Quarantined:    quarantined,
+			})
+		}
+
+		leases := make([]types.LeaseState, 0, len(n.Leases))
+		for _, l := range n.Leases {
+			if l.Active {
+				leases = append(leases, *l)
+			}
+		}
+		sort.Slice(leases, func(i, j int) bool { return leases[i].ID < leases[j].ID })
+
+		nodes = append(nodes, NodeStatusSummary{
+			ID:        n.ID,
+			Health:    n.Health,
+			DataAddr:  n.DataAddr,
+			Host:      n.Host,
+			GPUs:      append([]types.GPUState(nil), n.GPUs...),
+			Instances: insts,
+			Leases:    leases,
+			Recipes:   recNames,
+		})
+	}
+
+	return StatusSnapshot{
+		Timestamp: e.state.Now,
+		QueueLen:  len(e.queue),
+		Active:    len(e.active),
+		Pins:      pins,
+		Nodes:     nodes,
+	}
+}

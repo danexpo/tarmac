@@ -1,0 +1,141 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/danexpo/tarmac/internal/config"
+	"github.com/danexpo/tarmac/internal/envelope"
+	"github.com/danexpo/tarmac/internal/proxy"
+	"github.com/danexpo/tarmac/internal/scheduler"
+	"github.com/danexpo/tarmac/internal/types"
+)
+
+func newTestServer(t *testing.T, upstreamURL string) (*Server, *scheduler.Engine) {
+	t.Helper()
+	cfg := &config.CoordinatorConfig{
+		ClusterSecret: []byte("test-server-secret-32-bytes-long"),
+		APIKeys: []config.APIKeySpec{
+			{
+				Name:            "swarm",
+				Key:             "sk-swarm",
+				Scope:           config.ScopeData,
+				DefaultPriority: types.PriorityBatch,
+				MaxPriority:     types.PriorityBatch,
+				AllowedModels:   []string{"qwen4"},
+			},
+			{
+				Name:            "admin",
+				Key:             "sk-admin",
+				Scope:           config.ScopeAdmin,
+				DefaultPriority: types.PriorityInteractive,
+				MaxPriority:     types.PriorityInteractive,
+				AllowPin:        true,
+				AllowedModels:   []string{"*"},
+			},
+		},
+		Models: map[string]types.ModelSpec{
+			"qwen4": {
+				ID:           "qwen4",
+				DisplayName:  "Qwen4 35B-A3B",
+				Listed:       true,
+				Guaranteed:   types.Envelope{Context: 131072, Vision: true, Tools: true},
+				QualityOrder: []string{"qwen4-v100"},
+			},
+		},
+	}
+	store := config.NewStore(cfg)
+	now := time.Now()
+	st := scheduler.NewFleetState(now)
+	st.Models = cfg.Models
+	st.Nodes["svr6800k"] = &types.NodeState{
+		ID: "svr6800k", Health: types.NodeHealthy, LastHeartbeat: now,
+		AvailableRecipes: map[string]types.RecipeSpec{
+			"qwen4-v100": {
+				Name:         "qwen4-v100",
+				Model:        "qwen4",
+				Capabilities: types.RecipeCapabilities{Context: 262144, Vision: true, Tools: true, Slots: 4, InteractiveReservedSlots: 1},
+				Priors:       types.RecipePriors{ColdLoadS: 18, PrefillTPS: 6000, DecodeTPS: 280},
+				Protocol:     types.ProtocolSpec{Adapter: "llm-api", Upstream: upstreamURL},
+			},
+		},
+		Instances: map[string]*types.InstanceState{
+			"inst_v100": {
+				ID: "inst_v100", NodeID: "svr6800k", Recipe: "qwen4-v100", Model: "qwen4",
+				Status: types.InstanceReady, SlotsTotal: 4, InteractiveReservedSlots: 1, LastUsed: now,
+			},
+		},
+	}
+	eng := scheduler.NewEngine(st, scheduler.DefaultPolicy())
+	eng.UseRealClock(true)
+	prx := proxy.NewHandler(store, eng, envelope.NewRatioCalibrator())
+	return New(store, eng, prx, func() error { return nil }), eng
+}
+
+func TestControlPlaneAuthCompatAndBudget(t *testing.T) {
+	srv, _ := newTestServer(t, "http://127.0.0.1:1")
+	h := srv.Handler()
+
+	// 1) Swarm key (data scope) denied on /v1/tarmac/status (admin only).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/tarmac/status", nil)
+	req.Header.Set("Authorization", "Bearer sk-swarm")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for data key on /v1/tarmac/status, got %d", rec.Code)
+	}
+
+	// 2) Swarm key allowed on /v1/tarmac/budget and sees 3 batch slots (4 - 1 interactive reserved).
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/tarmac/budget?model=qwen4", nil)
+	req2.Header.Set("Authorization", "Bearer sk-swarm")
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on budget, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var bud scheduler.BudgetReport
+	if err := json.Unmarshal(rec2.Body.Bytes(), &bud); err != nil {
+		t.Fatal(err)
+	}
+	if bud.RecommendedConcurrency != 3 {
+		t.Fatalf("expected 3 batch slots (4 - 1 reserved), got %d", bud.RecommendedConcurrency)
+	}
+
+	// 3) llama-swap compat /running returns loaded model.
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodGet, "/running", nil)
+	req3.Header.Set("Authorization", "Bearer sk-swarm")
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), `"qwen4"`) {
+		t.Fatalf("expected /running to list qwen4, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+
+	// 4) Admin drain + undrain works cleanly.
+	rec4 := httptest.NewRecorder()
+	req4 := httptest.NewRequest(http.MethodPost, "/v1/tarmac/nodes/svr6800k/drain", nil)
+	req4.Header.Set("Authorization", "Bearer sk-admin")
+	h.ServeHTTP(rec4, req4)
+	if rec4.Code != http.StatusOK {
+		t.Fatalf("expected 200 draining node, got %d: %s", rec4.Code, rec4.Body.String())
+	}
+
+	rec5 := httptest.NewRecorder()
+	req5 := httptest.NewRequest(http.MethodGet, "/upstream/qwen4/health", nil)
+	req5.Header.Set("Authorization", "Bearer sk-swarm")
+	h.ServeHTTP(rec5, req5)
+	if rec5.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for /upstream/qwen4/health while drained, got %d", rec5.Code)
+	}
+
+	rec6 := httptest.NewRecorder()
+	req6 := httptest.NewRequest(http.MethodPost, "/v1/tarmac/nodes/svr6800k/undrain", nil)
+	req6.Header.Set("Authorization", "Bearer sk-admin")
+	h.ServeHTTP(rec6, req6)
+	if rec6.Code != http.StatusOK {
+		t.Fatalf("expected 200 undraining node, got %d", rec6.Code)
+	}
+}

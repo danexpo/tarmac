@@ -179,8 +179,9 @@ type TelemetrySpec struct {
 
 // ProtocolSpec configures how the coordinator proxies traffic to the recipe.
 type ProtocolSpec struct {
-	Adapter  string `yaml:"adapter" json:"adapter"` // llm-api | http-passthrough
-	Upstream string `yaml:"upstream,omitempty" json:"upstream,omitempty"`
+	Adapter         string `yaml:"adapter" json:"adapter"` // llm-api | http-passthrough
+	Upstream        string `yaml:"upstream,omitempty" json:"upstream,omitempty"`
+	UpstreamKeyFile string `yaml:"upstream_key_file,omitempty" json:"upstream_key_file,omitempty"`
 }
 
 // RecipeSpec is a node-local recipe advertised by name to the coordinator.
