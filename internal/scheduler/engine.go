@@ -34,6 +34,8 @@ type BudgetReport struct {
 	Model                  string       `json:"model"`
 	Priority               string       `json:"priority"`
 	RecommendedConcurrency int          `json:"recommended_concurrency"`
+	RecommendedSubagents   int          `json:"recommended_subagents"`
+	ActiveRequests         int          `json:"active_requests"`
 	Lanes                  []BudgetLane `json:"lanes"`
 	Notes                  []string     `json:"notes,omitempty"`
 }
@@ -552,9 +554,22 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 		prio = types.PriorityBatch
 	}
 
+	// Honor alias pin and coordinator-level model pin so budget matches Decide().
+	pinNode := ""
+	pinRecipe := target.PinRecipe
+	if coordPin, pinned := e.state.Pins[target.ModelID]; pinned {
+		if pinNode == "" {
+			pinNode = coordPin.NodeID
+		}
+		if pinRecipe == "" {
+			pinRecipe = coordPin.Recipe
+		}
+	}
+
 	report := BudgetReport{
-		Model:    target.ModelID,
-		Priority: prio.String(),
+		Model:          target.ModelID,
+		Priority:       prio.String(),
+		ActiveRequests: len(e.active),
 	}
 
 	nodeIDs := make([]string, 0, len(e.state.Nodes))
@@ -563,9 +578,14 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 	}
 	sort.Strings(nodeIDs)
 
+	maxRank := len(target.QualityRank)
+
 	for _, nodeID := range nodeIDs {
 		node := e.state.Nodes[nodeID]
 		if node.Health != types.NodeHealthy {
+			continue
+		}
+		if pinNode != "" && node.ID != pinNode {
 			continue
 		}
 		for _, l := range node.Leases {
@@ -576,16 +596,40 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 
 		recipeNames := make([]string, 0, len(node.AvailableRecipes))
 		for rName := range node.AvailableRecipes {
-			recipeNames = append(recipeNames, rName)
-		}
-		sort.Strings(recipeNames)
-
-		for _, rName := range recipeNames {
 			if !target.EligibleRecipes[rName] {
 				continue
 			}
-			recipe := node.AvailableRecipes[rName]
+			if pinRecipe != "" && rName != pinRecipe {
+				continue
+			}
+			recipeNames = append(recipeNames, rName)
+		}
+		// Sort by quality_order rank first so higher-quality cold recipes win GPU claims on a node.
+		sort.Slice(recipeNames, func(i, j int) bool {
+			ri, okI := target.QualityRank[recipeNames[i]]
+			if !okI {
+				ri = maxRank
+			}
+			rj, okJ := target.QualityRank[recipeNames[j]]
+			if !okJ {
+				rj = maxRank
+			}
+			if ri != rj {
+				return ri < rj
+			}
+			return recipeNames[i] < recipeNames[j]
+		})
 
+		type coldCand struct {
+			name      string
+			recipe    types.RecipeSpec
+			placement placementResult
+		}
+		var coldCands []coldCand
+
+		// Pass 1: warm ready instances (already placed on disjoint resources).
+		for _, rName := range recipeNames {
+			recipe := node.AvailableRecipes[rName]
 			var warmInst *types.InstanceState
 			for _, inst := range node.Instances {
 				if inst.Recipe == rName && inst.Status == types.InstanceReady {
@@ -593,7 +637,6 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 					break
 				}
 			}
-
 			if warmInst != nil {
 				slots := warmInst.SlotsTotal
 				if slots <= 0 {
@@ -604,6 +647,9 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 					reserved := warmInst.InteractiveReservedSlots
 					if reserved <= 0 {
 						reserved = recipe.Capabilities.InteractiveReservedSlots
+					}
+					if reserved >= slots {
+						reserved = maxInt(0, slots-1)
 					}
 					allowed = maxInt(0, slots-reserved)
 				}
@@ -628,23 +674,71 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 			// Cold check: free capacity only (swarms shouldn't count evictions as guaranteed budget).
 			placement := findColdPlacement(node, recipe, e.state.Now, e.policy)
 			if placement.OK && len(placement.EvictVictims) == 0 {
-				slots := recipe.Capabilities.EffectiveSlots()
-				if prio == types.PriorityBatch {
-					slots = maxInt(0, slots-recipe.Capabilities.InteractiveReservedSlots)
-				}
-				_, decTPS, _ := effectiveRates(recipe, nil, 1)
-				report.Lanes = append(report.Lanes, BudgetLane{
-					NodeID:       node.ID,
-					Recipe:       rName,
-					State:        "cold_available",
-					FreeSlots:    slots,
-					MaxContext:   recipe.Capabilities.Context,
-					EstDecodeTPS: round2(decTPS),
-				})
-				report.RecommendedConcurrency += slots
+				coldCands = append(coldCands, coldCand{name: rName, recipe: recipe, placement: placement})
 			}
 		}
+
+		// Pass 2: greedily count non-overlapping cold-available recipes on this node (highest quality first)
+		// so mutually exclusive recipes sharing the same GPUs (e.g. qwen4-pc-fnfl and qwen4-pc-q4) are never double-counted.
+		pendingRAM := 0.0
+		for _, r := range node.PendingReservations {
+			pendingRAM += r.RAMGB
+		}
+		availColdRAM := node.Host.RAMAvailGB - pendingRAM - node.Host.RAMHeadroomGB
+		claimedColdGPUs := make(map[string]string) // pci -> claiming recipe
+
+		for _, cc := range coldCands {
+			slots := cc.recipe.Capabilities.EffectiveSlots()
+			if prio == types.PriorityBatch {
+				reserved := cc.recipe.Capabilities.InteractiveReservedSlots
+				if reserved >= slots {
+					reserved = maxInt(0, slots-1)
+				}
+				slots = maxInt(0, slots-reserved)
+			}
+
+			conflictRecipe := ""
+			for _, pci := range cc.placement.AssignedGPUs {
+				if owner, taken := claimedColdGPUs[pci]; taken {
+					conflictRecipe = owner
+					break
+				}
+			}
+			if conflictRecipe != "" {
+				report.Notes = append(report.Notes, fmt.Sprintf(
+					"%s: cold alternative %s (%d ctx, %d slots) shares GPUs with %s (not double-counted)",
+					node.ID, cc.name, cc.recipe.Capabilities.Context, slots, conflictRecipe,
+				))
+				continue
+			}
+			if cc.recipe.Requires.RAMGB > 0 && cc.recipe.Requires.RAMGB > availColdRAM {
+				report.Notes = append(report.Notes, fmt.Sprintf(
+					"%s: cold alternative %s exceeds remaining host RAM after other cold lanes",
+					node.ID, cc.name,
+				))
+				continue
+			}
+
+			for _, pci := range cc.placement.AssignedGPUs {
+				claimedColdGPUs[pci] = cc.name
+			}
+			availColdRAM -= cc.recipe.Requires.RAMGB
+
+			_, decTPS, _ := effectiveRates(cc.recipe, nil, 1)
+			report.Lanes = append(report.Lanes, BudgetLane{
+				NodeID:       node.ID,
+				Recipe:       cc.name,
+				State:        "cold_available",
+				FreeSlots:    slots,
+				MaxContext:   cc.recipe.Capabilities.Context,
+				EstDecodeTPS: round2(decTPS),
+			})
+			report.RecommendedConcurrency += slots
+		}
 	}
+
+	report.RecommendedSubagents = maxInt(0, report.RecommendedConcurrency-1)
+	report.Notes = append(report.Notes, "recommended_subagents reserves 1 slot for the calling coordinator (tool calls run between turns when active_requests excludes the caller)")
 
 	return report, nil
 }

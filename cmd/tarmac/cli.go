@@ -206,7 +206,7 @@ func runBudget(args []string) error {
 	u := fs.String("url", "", "coordinator URL")
 	kf := fs.String("key-file", "", "API key file")
 	model := fs.String("model", "", "logical model ID")
-	prio := fs.String("priority", "batch", "priority class (batch|agent|interactive)")
+	prio := fs.String("priority", "agent", "priority class (batch|agent|interactive)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -214,7 +214,7 @@ func runBudget(args []string) error {
 		*model = fs.Arg(0)
 	}
 	if *model == "" {
-		return fmt.Errorf("usage: tarmac budget --model <id> [--priority batch]")
+		return fmt.Errorf("usage: tarmac budget --model <id> [--priority agent|batch|interactive]")
 	}
 	c, err := newCLIClient(*u, *kf)
 	if err != nil {

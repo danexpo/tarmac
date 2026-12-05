@@ -658,3 +658,46 @@ func TestScenario7_ThreeTierQwen4EnvelopeFiltering(t *testing.T) {
 		t.Fatalf("90K text turn expected qwen4-pc-q4 fallback, got %s (%s)", pLong.TargetRecipe, pLong.Explain.Reason)
 	}
 }
+
+// Scenario 8: Budget never double-counts mutually exclusive cold recipes on the same node and reserves 1 slot for the caller.
+func TestScenario8_BudgetDeduplicatesColdGPUsAndReservesCaller(t *testing.T) {
+	now := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
+	st := makeDanFleet(now)
+	st.Nodes["svr6800k"].Instances["inst_v100"] = &types.InstanceState{
+		ID:                       "inst_v100",
+		NodeID:                   "svr6800k",
+		Recipe:                   "qwen4-v100-fnfl",
+		Model:                    "qwen4",
+		Status:                   types.InstanceReady,
+		AllocatedGPUs:            []string{"0000:01:00.0", "0000:02:00.0"},
+		AllocatedRAMGB:           16,
+		SlotsTotal:               4,
+		InteractiveReservedSlots: 1,
+		LastUsed:                 now,
+	}
+	eng := NewEngine(st, DefaultPolicy())
+
+	// Agent priority: 4 slots on V100 + 2 slots on PC (qwen4-pc-fnfl ONLY; qwen4-pc-q4 shares GPUs and must NOT be double-counted).
+	rep, err := eng.Budget("qwen4", types.PriorityAgent)
+	if err != nil {
+		t.Fatalf("Budget failed: %v", err)
+	}
+	if rep.RecommendedConcurrency != 6 {
+		t.Fatalf("Expected 6 total agent slots (4 V100 + 2 PC FNFL, no double count of PC Q4), got %d (%+v)", rep.RecommendedConcurrency, rep)
+	}
+	if rep.RecommendedSubagents != 5 {
+		t.Fatalf("Expected 5 recommended_subagents (6 - 1 caller reserve), got %d", rep.RecommendedSubagents)
+	}
+	if len(rep.Lanes) != 2 {
+		t.Fatalf("Expected 2 non-overlapping lanes (svr6800k + 5900xoma), got %d (%+v)", len(rep.Lanes), rep.Lanes)
+	}
+
+	// Pinned alias qwen4-v100 only counts V100 lane.
+	repPin, err := eng.Budget("qwen4-v100", types.PriorityAgent)
+	if err != nil {
+		t.Fatalf("Budget(qwen4-v100) failed: %v", err)
+	}
+	if repPin.RecommendedConcurrency != 4 || repPin.RecommendedSubagents != 3 || len(repPin.Lanes) != 1 {
+		t.Fatalf("Expected pinned qwen4-v100 budget 4/3/1 lane, got %+v", repPin)
+	}
+}
