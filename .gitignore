@@ -1,0 +1,18 @@
+# Binaries
+/tarmac
+/bin/
+*.exe
+*.out
+*.test
+
+# Local runtime state & secrets (never commit keys!)
+/state/
+/secrets/
+*.key
+*.db
+*.sqlite*
+
+# Editor / OS
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,539 @@
+package scheduler
+
+import (
+	"fmt"
+	"math"
+	"sort"
+
+	"github.com/danexpo/tarmac/internal/types"
+)
+
+// Decide is the pure-function core scheduler: Filter -> Score -> Select.
+// It performs zero side effects on FleetState and always returns a full ExplainRecord.
+func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
+	now := st.Now
+	if now.IsZero() {
+		now = req.Arrival
+	}
+
+	explain := types.ExplainRecord{
+		RequestID: req.ID,
+		Priority:  req.Priority,
+	}
+
+	target, found := st.ResolveTarget(req.RequestedModel)
+	if !found {
+		explain.Action = types.ActionReject
+		explain.Reason = fmt.Sprintf("unknown model or alias %q", req.RequestedModel)
+		return types.Plan{
+			RequestID:    req.ID,
+			Action:       types.ActionReject,
+			RejectCode:   404,
+			RejectReason: explain.Reason,
+			Explain:      explain,
+		}
+	}
+	explain.ResolvedModel = target.ModelID
+
+	// Effective priority: alias can override downward (e.g., xs-agents -> batch).
+	effPriority := req.Priority
+	if effPriority == types.PriorityUnset {
+		effPriority = types.PriorityAgent
+	}
+	if target.PriorityOverride != types.PriorityUnset && target.PriorityOverride < effPriority {
+		effPriority = target.PriorityOverride
+	}
+	explain.Priority = effPriority
+
+	// Effective pin: explicit request pin > alias pin > coordinator model pin.
+	pinNode := req.PinNode
+	pinRecipe := req.PinRecipe
+	if pinRecipe == "" && target.PinRecipe != "" {
+		pinRecipe = target.PinRecipe
+	}
+	if coordPin, ok := st.Pins[target.ModelID]; ok {
+		if pinNode == "" {
+			pinNode = coordPin.NodeID
+		}
+		if pinRecipe == "" {
+			pinRecipe = coordPin.Recipe
+		}
+	}
+
+	// Estimate output tokens from per-session EWMA (or request hint, or priority default).
+	estOut := req.EstOutputTokens
+	if estOut <= 0 {
+		if ewma, ok := st.SessionOutEWMA[req.SessionKey]; ok && ewma > 0 {
+			estOut = int(math.Round(ewma))
+		} else {
+			estOut = pol.defaultOutputFor(effPriority)
+		}
+	}
+	if req.MaxTokens > 0 && estOut > req.MaxTokens {
+		estOut = req.MaxTokens
+	}
+
+	stickyBinding, hasSticky := st.Sticky[req.SessionKey]
+
+	type evaluated struct {
+		explain      types.CandidateExplain
+		node         *types.NodeState
+		recipe       types.RecipeSpec
+		inst         *types.InstanceState
+		qualityRank  int
+		immediate    bool // warm & free slot, OR cold & immediately startable
+		warmFallback bool // warm & free slot (eligible for speculative warmup of a better cold option)
+	}
+
+	var allEvals []evaluated
+	var eligible []evaluated
+	hasLeaseBlock := false
+	minLeaseWaitS := math.Inf(1)
+
+	// Deterministic node iteration order.
+	nodeIDs := make([]string, 0, len(st.Nodes))
+	for id := range st.Nodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Strings(nodeIDs)
+
+	maxRank := len(target.QualityRank)
+
+	for _, nodeID := range nodeIDs {
+		node := st.Nodes[nodeID]
+		if pinNode != "" && node.ID != pinNode {
+			continue
+		}
+
+		recipeNames := make([]string, 0, len(node.AvailableRecipes))
+		for rName := range node.AvailableRecipes {
+			recipeNames = append(recipeNames, rName)
+		}
+		sort.Strings(recipeNames)
+
+		for _, rName := range recipeNames {
+			recipe := node.AvailableRecipes[rName]
+			if !target.EligibleRecipes[rName] {
+				continue
+			}
+			if pinRecipe != "" && rName != pinRecipe {
+				continue
+			}
+
+			ce := types.CandidateExplain{
+				NodeID: node.ID,
+				Recipe: rName,
+			}
+
+			// Hard Filter 1: Node health
+			if node.Health != types.NodeHealthy {
+				ce.RejectReason = "node " + string(node.Health)
+				allEvals = append(allEvals, evaluated{explain: ce})
+				continue
+			}
+
+			// Hard Filter 2: Context grey-zone check & vision check
+			greyFactor := pol.ContextGreyZoneFactor
+			if greyFactor <= 0 {
+				greyFactor = 1.15
+			}
+			if recipe.Capabilities.Context > 0 && float64(req.EstPromptTokens) > float64(recipe.Capabilities.Context)*greyFactor {
+				ce.RejectReason = fmt.Sprintf("prompt %d exceeds recipe context %d", req.EstPromptTokens, recipe.Capabilities.Context)
+				allEvals = append(allEvals, evaluated{explain: ce})
+				continue
+			}
+			if req.HasImage && !recipe.Capabilities.Vision {
+				ce.RejectReason = "recipe lacks vision"
+				allEvals = append(allEvals, evaluated{explain: ce})
+				continue
+			}
+
+			// Check if an instance of this recipe already exists on this node.
+			var warmInst *types.InstanceState
+			for _, inst := range node.Instances {
+				if inst.Recipe == rName && inst.Status != types.InstanceFailed {
+					warmInst = inst
+					break
+				}
+			}
+
+			// Hard Filter 3: Circuit breaker / quarantine
+			if warmInst != nil && !warmInst.QuarantinedUntil.IsZero() && now.Before(warmInst.QuarantinedUntil) {
+				ce.InstanceID = warmInst.ID
+				ce.RejectReason = "instance quarantined"
+				allEvals = append(allEvals, evaluated{explain: ce})
+				continue
+			}
+
+			rank, hasRank := target.QualityRank[rName]
+			if !hasRank {
+				rank = maxRank
+			}
+			qualityBonus := float64(maxInt(0, maxRank-rank)) * pol.QualityStepS
+
+			// --- Branch A: Warm (or Starting) Instance ---
+			if warmInst != nil && warmInst.Status != types.InstanceDraining {
+				ce.InstanceID = warmInst.ID
+				ce.Warm = warmInst.Status == types.InstanceReady
+
+				slotsTotal := warmInst.SlotsTotal
+				if slotsTotal <= 0 {
+					slotsTotal = recipe.Capabilities.EffectiveSlots()
+				}
+				reservedForInteractive := warmInst.InteractiveReservedSlots
+				if reservedForInteractive <= 0 {
+					reservedForInteractive = recipe.Capabilities.InteractiveReservedSlots
+				}
+
+				allowedSlots := slotsTotal
+				if effPriority == types.PriorityBatch && reservedForInteractive > 0 {
+					allowedSlots = maxInt(0, slotsTotal-reservedForInteractive)
+				}
+
+				poolLimit := recipe.Capabilities.EffectiveMaxPoolContext()
+				poolFull := warmInst.InFlight > 0 && (warmInst.InFlightCtxTokens+req.EstPromptTokens+estOut) > poolLimit
+				slotsFull := warmInst.InFlight >= allowedSlots
+				busy := warmInst.Status == types.InstanceStarting || slotsFull || poolFull
+
+				cachedTokens, cacheHit := sessionCacheMatch(warmInst, req)
+				if !cacheHit && hasSticky && stickyBinding.InstanceID == warmInst.ID && stickyBinding.NodeID == node.ID {
+					// Sticky binding known even if LRU aged out slightly; don't fabricate cached tokens.
+					ce.StickyHit = true
+				} else {
+					ce.StickyHit = cacheHit
+				}
+				uncached := maxInt(0, req.EstPromptTokens-cachedTokens)
+
+				estConcurrency := warmInst.InFlight + 1
+				if busy && warmInst.InFlight > 0 {
+					estConcurrency = warmInst.InFlight
+				}
+				prefillTPS, decodeTPS, coldLoadS := effectiveRates(recipe, warmInst, estConcurrency)
+
+				queueWaitS := 0.0
+				loadS := 0.0
+				if warmInst.Status == types.InstanceStarting {
+					elapsed := 0.0
+					if !warmInst.LoadedAt.IsZero() && now.After(warmInst.LoadedAt) {
+						elapsed = now.Sub(warmInst.LoadedAt).Seconds()
+					}
+					loadS = math.Max(1.0, coldLoadS-elapsed)
+				} else if busy {
+					if allowedSlots == 0 {
+						ce.RejectReason = "all slots reserved for interactive"
+						allEvals = append(allEvals, evaluated{explain: ce})
+						continue
+					}
+					queueWaitS = estimateQueueWaitS(warmInst, decodeTPS, estOut)
+				}
+
+				prefillS := float64(uncached) / prefillTPS
+				decodeS := float64(estOut) / decodeTPS
+				total := queueWaitS + loadS + prefillS + decodeS - qualityBonus
+
+				ce.Eligible = true
+				ce.Busy = busy
+				ce.CachedTokens = cachedTokens
+				ce.UncachedTokens = uncached
+				ce.QueueWaitS = round2(queueWaitS)
+				ce.LoadS = round2(loadS)
+				ce.PrefillS = round2(prefillS)
+				ce.DecodeS = round2(decodeS)
+				ce.QualityBonusS = round2(qualityBonus)
+				ce.TotalScoreS = round2(total)
+				ce.AssignedGPUs = append([]string(nil), warmInst.AllocatedGPUs...)
+
+				ev := evaluated{
+					explain:      ce,
+					node:         node,
+					recipe:       recipe,
+					inst:         warmInst,
+					qualityRank:  rank,
+					immediate:    !busy,
+					warmFallback: !busy,
+				}
+				allEvals = append(allEvals, ev)
+				eligible = append(eligible, ev)
+				continue
+			}
+
+			// --- Branch B: Cold Recipe ---
+			// Check if already reserved by a pending start on this node (singleflight).
+			for _, res := range node.PendingReservations {
+				if res.Recipe == rName {
+					prefillTPS, decodeTPS, coldLoadS := effectiveRates(recipe, nil, 1)
+					elapsed := 0.0
+					if now.After(res.CreatedAt) {
+						elapsed = now.Sub(res.CreatedAt).Seconds()
+					}
+					loadS := math.Max(1.0, coldLoadS-elapsed)
+					prefillS := float64(req.EstPromptTokens) / prefillTPS
+					decodeS := float64(estOut) / decodeTPS
+					total := loadS + prefillS + decodeS - qualityBonus
+
+					ce.Eligible = true
+					ce.Busy = true
+					ce.UncachedTokens = req.EstPromptTokens
+					ce.LoadS = round2(loadS)
+					ce.PrefillS = round2(prefillS)
+					ce.DecodeS = round2(decodeS)
+					ce.QualityBonusS = round2(qualityBonus)
+					ce.TotalScoreS = round2(total)
+					ce.AssignedGPUs = append([]string(nil), res.GPUs...)
+
+					ev := evaluated{
+						explain:     ce,
+						node:        node,
+						recipe:      recipe,
+						qualityRank: rank,
+						immediate:   false,
+					}
+					allEvals = append(allEvals, ev)
+					eligible = append(eligible, ev)
+					goto nextRecipe
+				}
+			}
+
+			{
+				placement := findColdPlacement(node, recipe, now, pol)
+				if !placement.OK {
+					ce.RejectReason = placement.Reason
+					// Track lease wait if blocked by an active lease so we can queue vs fail-fast accurately.
+					for _, l := range node.Leases {
+						if l.Active {
+							hasLeaseBlock = true
+							if l.EstRemaining > 0 && l.EstRemaining.Seconds() < minLeaseWaitS {
+								minLeaseWaitS = l.EstRemaining.Seconds()
+							}
+						}
+					}
+					allEvals = append(allEvals, evaluated{explain: ce})
+					continue
+				}
+
+				prefillTPS, decodeTPS, coldLoadS := effectiveRates(recipe, nil, 1)
+				prefillS := float64(req.EstPromptTokens) / prefillTPS
+				decodeS := float64(estOut) / decodeTPS
+				total := coldLoadS + prefillS + decodeS + placement.EvictCostS - qualityBonus
+
+				ce.Eligible = true
+				ce.Warm = false
+				ce.Busy = false
+				ce.UncachedTokens = req.EstPromptTokens
+				ce.LoadS = round2(coldLoadS)
+				ce.PrefillS = round2(prefillS)
+				ce.DecodeS = round2(decodeS)
+				ce.EvictCostS = round2(placement.EvictCostS)
+				ce.QualityBonusS = round2(qualityBonus)
+				ce.TotalScoreS = round2(total)
+				ce.EvictVictims = placement.EvictVictims
+				ce.AssignedGPUs = placement.AssignedGPUs
+
+				ev := evaluated{
+					explain:     ce,
+					node:        node,
+					recipe:      recipe,
+					qualityRank: rank,
+					immediate:   true,
+				}
+				allEvals = append(allEvals, ev)
+				eligible = append(eligible, ev)
+			}
+		nextRecipe:
+		}
+	}
+
+	// Build explain candidate list.
+	explain.Candidates = make([]types.CandidateExplain, len(allEvals))
+	for i, e := range allEvals {
+		explain.Candidates[i] = e.explain
+	}
+
+	// No eligible candidates at all.
+	if len(eligible) == 0 {
+		if hasLeaseBlock {
+			if req.MaxWait > 0 && !math.IsInf(minLeaseWaitS, 1) && minLeaseWaitS > req.MaxWait.Seconds() {
+				explain.Action = types.ActionReject
+				explain.Reason = fmt.Sprintf("all viable nodes leased (min remaining %.0fs > max_wait %.0fs)", minLeaseWaitS, req.MaxWait.Seconds())
+				return types.Plan{
+					RequestID:    req.ID,
+					Action:       types.ActionReject,
+					RejectCode:   503,
+					RejectReason: explain.Reason,
+					Explain:      explain,
+				}
+			}
+			explain.Action = types.ActionQueue
+			explain.Reason = "all viable nodes currently leased; queued"
+			return types.Plan{
+				RequestID: req.ID,
+				Action:    types.ActionQueue,
+				Explain:   explain,
+			}
+		}
+		explain.Action = types.ActionReject
+		explain.Reason = "no eligible node/recipe satisfies hard constraints"
+		return types.Plan{
+			RequestID:    req.ID,
+			Action:       types.ActionReject,
+			RejectCode:   422,
+			RejectReason: explain.Reason,
+			Explain:      explain,
+		}
+	}
+
+	// Sort eligible candidates by TotalScoreS ascending (tie-break: warm first, higher quality rank, stable node/recipe).
+	sort.Slice(eligible, func(i, j int) bool {
+		if eligible[i].explain.TotalScoreS != eligible[j].explain.TotalScoreS {
+			return eligible[i].explain.TotalScoreS < eligible[j].explain.TotalScoreS
+		}
+		if eligible[i].explain.Warm != eligible[j].explain.Warm {
+			return eligible[i].explain.Warm
+		}
+		if eligible[i].qualityRank != eligible[j].qualityRank {
+			return eligible[i].qualityRank < eligible[j].qualityRank
+		}
+		if eligible[i].explain.NodeID != eligible[j].explain.NodeID {
+			return eligible[i].explain.NodeID < eligible[j].explain.NodeID
+		}
+		return eligible[i].explain.Recipe < eligible[j].explain.Recipe
+	})
+
+	chosen := eligible[0]
+
+	// Apply sticky hysteresis: if the session's sticky warm instance is eligible and the best alternative
+	// does not beat it by BOTH >= StickyHysteresisPct AND >= StickyHysteresisS, keep the sticky instance.
+	if hasSticky {
+		for _, cand := range eligible {
+			if cand.inst != nil && cand.inst.ID == stickyBinding.InstanceID && cand.node.ID == stickyBinding.NodeID {
+				if chosen.inst == nil || chosen.inst.ID != cand.inst.ID {
+					stickyScore := cand.explain.TotalScoreS
+					bestScore := chosen.explain.TotalScoreS
+					absGain := stickyScore - bestScore
+					relThreshold := stickyScore * (1.0 - pol.StickyHysteresisPct)
+					if !(bestScore < relThreshold && absGain >= pol.StickyHysteresisS) {
+						chosen = cand
+						explain.StickyKept = true
+					}
+				}
+				break
+			}
+		}
+	}
+
+	// Respect MaxWait if chosen requires queuing or waiting longer than allowed.
+	if !chosen.immediate && req.MaxWait > 0 {
+		waitS := chosen.explain.QueueWaitS + chosen.explain.LoadS
+		if waitS > req.MaxWait.Seconds() {
+			explain.Action = types.ActionReject
+			explain.Reason = fmt.Sprintf("estimated wait %.1fs exceeds max_wait %.1fs", waitS, req.MaxWait.Seconds())
+			return types.Plan{
+				RequestID:    req.ID,
+				Action:       types.ActionReject,
+				RejectCode:   503,
+				RejectReason: explain.Reason,
+				Explain:      explain,
+			}
+		}
+	}
+
+	plan := types.Plan{
+		RequestID:     req.ID,
+		TargetNodeID:  chosen.node.ID,
+		TargetRecipe:  chosen.recipe.Name,
+		AssignedGPUs:  chosen.explain.AssignedGPUs,
+		AssignedRAMGB: chosen.recipe.Requires.RAMGB,
+	}
+
+	if !chosen.immediate {
+		// Best overall choice is to wait for a busy warm/starting slot (e.g., 6s queue beats 45s prompt re-read).
+		plan.Action = types.ActionQueue
+		if chosen.inst != nil {
+			plan.TargetInstanceID = chosen.inst.ID
+		}
+		explain.Action = types.ActionQueue
+		explain.ChosenNode = chosen.node.ID
+		explain.ChosenRecipe = chosen.recipe.Name
+		explain.Reason = fmt.Sprintf("queued for busy optimal candidate %s/%s (score %.1fs)", chosen.node.ID, chosen.recipe.Name, chosen.explain.TotalScoreS)
+		plan.Explain = explain
+		return plan
+	}
+
+	if chosen.inst != nil && chosen.explain.Warm {
+		// Route immediately to warm instance.
+		plan.Action = types.ActionRoute
+		plan.TargetInstanceID = chosen.inst.ID
+		explain.Action = types.ActionRoute
+		explain.ChosenNode = chosen.node.ID
+		explain.ChosenRecipe = chosen.recipe.Name
+		explain.Reason = fmt.Sprintf("routed to warm %s/%s (score %.1fs, cached %d tok)", chosen.node.ID, chosen.recipe.Name, chosen.explain.TotalScoreS, chosen.explain.CachedTokens)
+
+		// Speculative background warmup: only when serving on a warm fallback and a higher-quality
+		// cold candidate exists with completely FREE capacity (zero evictions), not already starting,
+		// and past warmup cooldown.
+		if pol.SpeculativeWarmup {
+			for _, cand := range eligible {
+				if cand.inst != nil || cand.explain.Warm || !cand.immediate {
+					continue
+				}
+				if len(cand.explain.EvictVictims) > 0 {
+					continue // free-capacity only, never evicts
+				}
+				if cand.qualityRank >= chosen.qualityRank {
+					continue // only warm strictly higher-ranked optimal placements
+				}
+				wKey := warmupKey(cand.node.ID, cand.recipe.Name)
+				if last, ok := st.WarmupLastAt[wKey]; ok && now.Sub(last).Seconds() < pol.WarmupCooldownS {
+					continue
+				}
+				plan.SpeculativeWarmup = &types.WarmupPlan{
+					NodeID:       cand.node.ID,
+					Recipe:       cand.recipe.Name,
+					AssignedGPUs: cand.explain.AssignedGPUs,
+					RAMGB:        cand.recipe.Requires.RAMGB,
+				}
+				break
+			}
+		}
+
+		plan.Explain = explain
+		return plan
+	}
+
+	// Cold start (possibly with idle evictions).
+	plan.Action = types.ActionStartAndRoute
+	plan.EvictInstances = chosen.explain.EvictVictims
+	explain.Action = types.ActionStartAndRoute
+	explain.ChosenNode = chosen.node.ID
+	explain.ChosenRecipe = chosen.recipe.Name
+	if len(plan.EvictInstances) > 0 {
+		explain.Reason = fmt.Sprintf("starting %s/%s after evicting %v (score %.1fs)", chosen.node.ID, chosen.recipe.Name, plan.EvictInstances, chosen.explain.TotalScoreS)
+	} else {
+		explain.Reason = fmt.Sprintf("starting %s/%s on free capacity (score %.1fs)", chosen.node.ID, chosen.recipe.Name, chosen.explain.TotalScoreS)
+	}
+	plan.Explain = explain
+	return plan
+}
+
+func estimateQueueWaitS(inst *types.InstanceState, decodeTPS float64, fallbackOut int) float64 {
+	if len(inst.InFlightEstRemainingS) > 0 {
+		minRem := inst.InFlightEstRemainingS[0]
+		for _, r := range inst.InFlightEstRemainingS[1:] {
+			if r < minRem {
+				minRem = r
+			}
+		}
+		if minRem > 0 {
+			return minRem
+		}
+	}
+	// Fallback estimate if no per-request remaining times recorded.
+	if decodeTPS <= 1 {
+		decodeTPS = 25
+	}
+	return math.Max(2.0, float64(fallbackOut)/decodeTPS*0.5)
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
