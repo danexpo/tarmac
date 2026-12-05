@@ -325,11 +325,12 @@ func (e *Engine) SyncExternalInstance(sync ExternalSync) []types.Plan {
 		}
 	}
 
-	// Blend observed telemetry speeds into concurrency-bucketed EWMA.
+	// Blend observed telemetry speeds into concurrency-bucketed EWMA (seeded from priors).
 	alpha := e.policy.EWMAAlpha
 	if alpha <= 0 || alpha > 1 {
 		alpha = 0.3
 	}
+	teleAlpha := alpha * 0.5
 	bucket := types.ConcurrencyBucket(maxInt(1, inst.InFlight))
 	if inst.Rates.DecodeTPS == nil {
 		inst.Rates.DecodeTPS = make(map[int]float64)
@@ -337,11 +338,15 @@ func (e *Engine) SyncExternalInstance(sync ExternalSync) []types.Plan {
 	if inst.Rates.PrefillTPS == nil {
 		inst.Rates.PrefillTPS = make(map[int]float64)
 	}
+	var priorPrefill, priorDecode float64
+	if hasRecipe {
+		priorPrefill, priorDecode, _ = effectiveRates(recipe, nil, bucket)
+	}
 	if sync.DecodeTPS > 1 {
-		inst.Rates.DecodeTPS[bucket] = blendEWMA(inst.Rates.DecodeTPS[bucket], sync.DecodeTPS, alpha)
+		blendRate(inst.Rates.DecodeTPS, bucket, priorDecode, sync.DecodeTPS, teleAlpha)
 	}
 	if sync.PrefillTPS > 10 {
-		inst.Rates.PrefillTPS[bucket] = blendEWMA(inst.Rates.PrefillTPS[bucket], sync.PrefillTPS, alpha)
+		blendRate(inst.Rates.PrefillTPS, bucket, priorPrefill, sync.PrefillTPS, teleAlpha)
 	}
 
 	if becameReady {

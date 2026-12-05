@@ -351,14 +351,23 @@ func (e *Engine) updateMetricsLocked(node *types.NodeState, inst *types.Instance
 		inst.Rates.DecodeTPS = make(map[int]float64)
 	}
 
-	newTokens := obs.ActualPromptTokens - obs.ReusedTokens
-	if newTokens > 0 && obs.PrefillMS > 0 {
-		rate := float64(newTokens) / (obs.PrefillMS / 1000.0)
-		inst.Rates.PrefillTPS[bucket] = blendEWMA(inst.Rates.PrefillTPS[bucket], rate, alpha)
+	var priorPrefill, priorDecode float64
+	if rec, ok := node.AvailableRecipes[inst.Recipe]; ok {
+		priorPrefill, priorDecode, _ = effectiveRates(rec, nil, bucket)
 	}
-	if obs.ActualOutputTokens > 0 && obs.DecodeMS > 0 {
+
+	newTokens := obs.ActualPromptTokens - obs.ReusedTokens
+	// Require a meaningful uncached prefill (>=512 new tokens, >=50ms) so tiny cached follow-up
+	// turns (dominated by fixed per-turn overhead) never poison the steady-state prefill EWMA.
+	if newTokens >= 512 && obs.PrefillMS >= 50 {
+		rate := float64(newTokens) / (obs.PrefillMS / 1000.0)
+		blendRate(inst.Rates.PrefillTPS, bucket, priorPrefill, rate, alpha)
+	}
+	// Require a meaningful decode sample (>=32 output tokens, >=100ms) so short tool-call replies
+	// don't drag down steady-state decode speed.
+	if obs.ActualOutputTokens >= 32 && obs.DecodeMS >= 100 {
 		rate := float64(obs.ActualOutputTokens) / (obs.DecodeMS / 1000.0)
-		inst.Rates.DecodeTPS[bucket] = blendEWMA(inst.Rates.DecodeTPS[bucket], rate, alpha)
+		blendRate(inst.Rates.DecodeTPS, bucket, priorDecode, rate, alpha)
 	}
 	if req.SessionKey != "" && obs.ActualOutputTokens > 0 {
 		e.state.SessionOutEWMA[req.SessionKey] = blendEWMA(e.state.SessionOutEWMA[req.SessionKey], float64(obs.ActualOutputTokens), alpha)
@@ -798,6 +807,28 @@ func blendEWMA(prev, sample, alpha float64) float64 {
 		return sample
 	}
 	return alpha*sample + (1-alpha)*prev
+}
+
+// blendRate seeds an empty concurrency bucket from the recipe's hardware prior before blending
+// and clamps single-sample outliers so noisy cached turns or coarse telemetry windows never
+// clobber a known hardware speed.
+func blendRate(rates map[int]float64, bucket int, prior, sample, alpha float64) {
+	if sample <= 0 {
+		return
+	}
+	prev := rates[bucket]
+	if prev <= 0 {
+		prev = prior
+	}
+	if prior > 0 {
+		if lo := prior * 0.2; sample < lo {
+			sample = lo
+		}
+		if hi := prior * 3.0; sample > hi {
+			sample = hi
+		}
+	}
+	rates[bucket] = blendEWMA(prev, sample, alpha)
 }
 
 func removeFirstFloat(slice []float64, target float64) []float64 {

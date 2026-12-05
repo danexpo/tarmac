@@ -701,3 +701,51 @@ func TestScenario8_BudgetDeduplicatesColdGPUsAndReservesCaller(t *testing.T) {
 		t.Fatalf("Expected pinned qwen4-v100 budget 4/3/1 lane, got %+v", repPin)
 	}
 }
+
+// Scenario 9: Tiny cached tool turns must not poison V100 prefill/decode EWMAs or cause spurious cold starts on PC.
+func TestScenario9_TinyCachedTurnsDoNotPoisonPrefillEWMA(t *testing.T) {
+	now := time.Date(2026, 12, 4, 23, 0, 0, 0, time.UTC)
+	st := makeDanFleet(now)
+	st.Nodes["svr6800k"].Instances["inst_v100"] = &types.InstanceState{
+		ID:                       "inst_v100",
+		NodeID:                   "svr6800k",
+		Recipe:                   "qwen4-v100-fnfl",
+		Model:                    "qwen4",
+		Status:                   types.InstanceReady,
+		AllocatedGPUs:            []string{"0000:01:00.0", "0000:02:00.0"},
+		AllocatedRAMGB:           16,
+		SlotsTotal:               4,
+		InteractiveReservedSlots: 1,
+		LastUsed:                 now,
+	}
+	eng := NewEngine(st, DefaultPolicy())
+
+	// Simulate 5 consecutive tiny cached tool turns (80 new tokens in 200ms -> 400 t/s, 12 output tokens in 120ms -> 100 t/s).
+	for i := 1; i <= 5; i++ {
+		id := fmt.Sprintf("cached_%d", i)
+		p := eng.Submit(types.Request{
+			ID: id, Arrival: now, RequestedModel: "qwen4", Priority: types.PriorityAgent,
+			SessionKey: "coord_sess", EstPromptTokens: 28000,
+		})
+		if p.TargetRecipe != "qwen4-v100-fnfl" {
+			t.Fatalf("turn %d expected qwen4-v100-fnfl, got %s", i, p.TargetRecipe)
+		}
+		eng.Complete(id, CompletionObs{
+			ActualPromptTokens: 28080,
+			ReusedTokens:       28000,
+			ActualOutputTokens: 12,
+			PrefillMS:          200,
+			DecodeMS:           120,
+		})
+	}
+
+	// Next fresh 40K turn MUST still route to idle warm V100 (NOT cold-start slow qwen4-pc-q4)!
+	pNext := eng.Submit(types.Request{
+		ID: "fresh_40k", Arrival: now, RequestedModel: "qwen4", Priority: types.PriorityAgent,
+		SessionKey: "new_subagent", EstPromptTokens: 40000,
+	})
+	if pNext.Action != types.ActionRoute || pNext.TargetRecipe != "qwen4-v100-fnfl" {
+		t.Fatalf("Fresh 40K turn should route to idle warm qwen4-v100-fnfl, got %s %s (%s)",
+			pNext.Action, pNext.TargetRecipe, pNext.Explain.Reason)
+	}
+}

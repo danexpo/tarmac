@@ -316,10 +316,12 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 		}
 
 		// Blend live telemetry rates without clobbering coordinator-owned InFlight counts.
+		// Use half alpha for coarse poll-window telemetry and seed from recipe priors.
 		alpha := e.policy.EWMAAlpha
 		if alpha <= 0 || alpha > 1 {
 			alpha = 0.3
 		}
+		teleAlpha := alpha * 0.5
 		bucket := types.ConcurrencyBucket(maxInt(1, inst.InFlight))
 		if inst.Rates.DecodeTPS == nil {
 			inst.Rates.DecodeTPS = make(map[int]float64)
@@ -327,11 +329,15 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 		if inst.Rates.PrefillTPS == nil {
 			inst.Rates.PrefillTPS = make(map[int]float64)
 		}
+		var priorPrefill, priorDecode float64
+		if rec, ok := node.AvailableRecipes[inst.Recipe]; ok {
+			priorPrefill, priorDecode, _ = effectiveRates(rec, nil, bucket)
+		}
 		if obs.DecodeTPS > 1 {
-			inst.Rates.DecodeTPS[bucket] = blendEWMA(inst.Rates.DecodeTPS[bucket], obs.DecodeTPS, alpha)
+			blendRate(inst.Rates.DecodeTPS, bucket, priorDecode, obs.DecodeTPS, teleAlpha)
 		}
 		if obs.PrefillTPS > 10 {
-			inst.Rates.PrefillTPS[bucket] = blendEWMA(inst.Rates.PrefillTPS[bucket], obs.PrefillTPS, alpha)
+			blendRate(inst.Rates.PrefillTPS, bucket, priorPrefill, obs.PrefillTPS, teleAlpha)
 		}
 	}
 
