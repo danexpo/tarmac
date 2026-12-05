@@ -197,33 +197,6 @@ func (s *Server) handleUnloadCompat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "note": "external backends are not unloaded by coordinator in M1"})
 }
 
-func (s *Server) handleUpstreamCompat(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireAuth(w, r, false); !ok {
-		return
-	}
-	// Pattern: /upstream/<model-or-recipe>/health
-	rest := strings.TrimPrefix(r.URL.Path, "/upstream/")
-	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) < 2 || parts[1] != "health" {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "only /upstream/<model>/health is supported in M1"})
-		return
-	}
-	modelID := parts[0]
-	snap := s.Engine.StatusSnapshot()
-	for _, n := range snap.Nodes {
-		if n.Health != types.NodeHealthy {
-			continue
-		}
-		for _, inst := range n.Instances {
-			if (inst.Model == modelID || inst.Recipe == modelID) && inst.Status == types.InstanceReady && !inst.Quarantined {
-				writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "node": n.ID, "recipe": inst.Recipe})
-				return
-			}
-		}
-	}
-	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unavailable", "model": modelID})
-}
-
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAuth(w, r, true); !ok {
 		return

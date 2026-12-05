@@ -729,6 +729,125 @@ func (e *Engine) SweepStaleAgents(suspectAfter, offlineAfter time.Duration) {
 	}
 }
 
+// EnsureService finds or starts a non-LLM service recipe (e.g., comfyui, clipbox) and waits
+// until the service instance is ready, returning its target node, instance ID, and upstream URL.
+func (e *Engine) EnsureService(ctx context.Context, serviceName string) (nodeID, instID, upstreamURL string, err error) {
+	for {
+		e.mu.Lock()
+		e.tickNowLocked()
+
+		// 1. Check if already running & ready on any healthy node.
+		nodeIDs := make([]string, 0, len(e.state.Nodes))
+		for id := range e.state.Nodes {
+			nodeIDs = append(nodeIDs, id)
+		}
+		sort.Strings(nodeIDs)
+
+		for _, nid := range nodeIDs {
+			n := e.state.Nodes[nid]
+			if n.Health != types.NodeHealthy {
+				continue
+			}
+			for _, inst := range n.Instances {
+				if inst.Service == serviceName && inst.Status == types.InstanceReady {
+					inst.LastUsed = e.state.Now
+					inst.IdleFor = 0
+					u := inst.UpstreamURL
+					if u == "" {
+						u = n.AvailableRecipes[inst.Recipe].Protocol.Upstream
+					}
+					e.mu.Unlock()
+					return nid, inst.ID, u, nil
+				}
+			}
+		}
+
+		// 2. Otherwise check if starting or startable on a healthy node.
+		var targetNode string
+		var targetRecipe types.RecipeSpec
+		alreadyStarting := false
+		for _, nid := range nodeIDs {
+			n := e.state.Nodes[nid]
+			if n.Health != types.NodeHealthy {
+				continue
+			}
+			for _, rec := range n.AvailableRecipes {
+				if rec.Service != serviceName {
+					continue
+				}
+				for _, inst := range n.Instances {
+					if inst.Recipe == rec.Name && inst.Status == types.InstanceStarting {
+						alreadyStarting = true
+						targetNode = nid
+						targetRecipe = rec
+						break
+					}
+				}
+				if alreadyStarting {
+					break
+				}
+				for _, res := range n.PendingReservations {
+					if res.Recipe == rec.Name {
+						alreadyStarting = true
+						targetNode = nid
+						targetRecipe = rec
+						break
+					}
+				}
+				if alreadyStarting {
+					break
+				}
+				placement := findColdPlacement(n, rec, e.state.Now, e.policy)
+				if placement.OK {
+					targetNode = nid
+					targetRecipe = rec
+					// Reserve & add to DesiredState.
+					for _, vid := range placement.EvictVictims {
+						if victim, ok := n.Instances[vid]; ok && victim.InFlight == 0 {
+							victim.Status = types.InstanceDraining
+							e.removeDesiredInstanceLocked(nid, vid)
+						}
+					}
+					if n.PendingReservations == nil {
+						n.PendingReservations = make(map[string]*types.Reservation)
+					}
+					e.nextResSeq++
+					resID := fmt.Sprintf("svc_%d", e.nextResSeq)
+					n.PendingReservations[resID] = &types.Reservation{
+						ID:             resID,
+						NodeID:         nid,
+						Recipe:         rec.Name,
+						GPUs:           placement.AssignedGPUs,
+						RAMGB:          rec.Requires.RAMGB,
+						EvictInstances: placement.EvictVictims,
+						CreatedAt:      e.state.Now,
+					}
+					e.addDesiredInstanceLocked(nid, rec.Name, placement.AssignedGPUs, rec.Requires.RAMGB, false)
+					alreadyStarting = true
+					break
+				}
+			}
+			if alreadyStarting {
+				break
+			}
+		}
+		e.mu.Unlock()
+
+		if !alreadyStarting {
+			return "", "", "", fmt.Errorf("service %q unavailable (no healthy node with free/evictable capacity)", serviceName)
+		}
+
+		// Wait briefly for agent heartbeat to report InstanceReady.
+		_ = targetNode
+		_ = targetRecipe
+		select {
+		case <-ctx.Done():
+			return "", "", "", ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 func firstNonEmpty(a, b string) string {
 	if a != "" {
 		return a
