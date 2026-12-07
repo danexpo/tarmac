@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"time"
 
 	"github.com/danexpo/tarmac/internal/types"
 )
@@ -44,6 +45,19 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 		effPriority = target.PriorityOverride
 	}
 	explain.Priority = effPriority
+
+	// Effective routing mode: request header > model/alias > scheduler policy > balanced.
+	routingMode := pol.RoutingMode
+	if target.RoutingMode != types.RoutingModeUnset {
+		routingMode = target.RoutingMode
+	}
+	if req.RoutingMode != types.RoutingModeUnset {
+		routingMode = req.RoutingMode
+	}
+	if routingMode == types.RoutingModeUnset {
+		routingMode = types.RoutingModeBalanced
+	}
+	explain.RoutingMode = routingMode
 
 	// Effective pin: explicit request pin > alias pin > coordinator model pin.
 	pinNode := req.PinNode
@@ -98,6 +112,34 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 	sort.Strings(nodeIDs)
 
 	maxRank := len(target.QualityRank)
+
+	// In throughput mode, detect whether any eligible warm instance already has active load
+	// so multi-turn agent/batch bursts can amortize cold-starting idle nodes to spread T/S.
+	anyWarmLoaded := false
+	if routingMode == types.RoutingModeThroughput {
+		for _, nodeID := range nodeIDs {
+			n := st.Nodes[nodeID]
+			if n.Health != types.NodeHealthy {
+				continue
+			}
+			for _, inst := range n.Instances {
+				if target.EligibleRecipes[inst.Recipe] && inst.Status == types.InstanceReady && inst.InFlight > 0 {
+					anyWarmLoaded = true
+					break
+				}
+			}
+			if anyWarmLoaded {
+				break
+			}
+		}
+	}
+	coldAmortize := 1.0
+	if routingMode == types.RoutingModeThroughput && anyWarmLoaded && effPriority != types.PriorityInteractive {
+		coldAmortize = pol.ThroughputColdAmortize
+		if coldAmortize < 1.0 {
+			coldAmortize = 3.0
+		}
+	}
 
 	for _, nodeID := range nodeIDs {
 		node := st.Nodes[nodeID]
@@ -170,6 +212,9 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 				rank = maxRank
 			}
 			qualityBonus := float64(maxInt(0, maxRank-rank)) * pol.QualityStepS
+			if routingMode == types.RoutingModeThroughput {
+				qualityBonus = 0
+			}
 
 			// --- Branch A: Warm (or Starting) Instance ---
 			if warmInst != nil && warmInst.Status != types.InstanceDraining {
@@ -227,12 +272,34 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 						allEvals = append(allEvals, evaluated{explain: ce})
 						continue
 					}
-					queueWaitS = estimateQueueWaitS(warmInst, decodeTPS, estOut)
+					queueWaitS = estimateQueueWaitS(warmInst, now, decodeTPS, estOut)
 				}
 
 				prefillS := float64(uncached) / prefillTPS
 				decodeS := float64(estOut) / decodeTPS
-				total := queueWaitS + loadS + prefillS + decodeS - qualityBonus
+				contentionS := 0.0
+				if routingMode == types.RoutingModeThroughput && warmInst.Status == types.InstanceReady && warmInst.InFlight > 0 {
+					// Account for marginal slowdown inflicted on already-running turns on this instance.
+					// Keep score strictly monotonic across busy transitions so a full instance never scores
+					// better than one with free slots.
+					curConc := warmInst.InFlight
+					if busy && curConc > 1 {
+						curConc = warmInst.InFlight - 1
+					}
+					_, curDecTPS, _ := effectiveRates(recipe, warmInst, curConc)
+					if curDecTPS > 1 && decodeTPS > 1 && decodeTPS < curDecTPS {
+						deltaPerTurn := float64(estOut) * (1.0/decodeTPS - 1.0/curDecTPS)
+						if deltaPerTurn > 0 {
+							contentionS += float64(curConc) * deltaPerTurn
+						}
+					}
+					// For fresh uncached turns, spread across idle/less-loaded nodes before stacking slots or queuing.
+					if cachedTokens == 0 {
+						loadDepth := warmInst.InFlight + warmInst.QueuedWaiting
+						contentionS += float64(loadDepth) * 4.0
+					}
+				}
+				total := queueWaitS + loadS + prefillS + decodeS + contentionS - qualityBonus
 
 				ce.Eligible = true
 				ce.Busy = busy
@@ -242,6 +309,7 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 				ce.LoadS = round2(loadS)
 				ce.PrefillS = round2(prefillS)
 				ce.DecodeS = round2(decodeS)
+				ce.ContentionS = round2(contentionS)
 				ce.QualityBonusS = round2(qualityBonus)
 				ce.TotalScoreS = round2(total)
 				ce.AssignedGPUs = append([]string(nil), warmInst.AllocatedGPUs...)
@@ -270,22 +338,43 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 			// Check if already reserved by a pending start on this node (singleflight).
 			for _, res := range node.PendingReservations {
 				if res.Recipe == rName {
-					prefillTPS, decodeTPS, coldLoadS := effectiveRates(recipe, nil, 1)
+					slots := recipe.Capabilities.EffectiveSlots()
+					estConc := minInt(slots, res.QueuedWaiting+1)
+					prefillTPS, decodeTPS, coldLoadS := effectiveRates(recipe, nil, estConc)
 					elapsed := 0.0
 					if now.After(res.CreatedAt) {
 						elapsed = now.Sub(res.CreatedAt).Seconds()
 					}
 					loadS := math.Max(1.0, coldLoadS-elapsed)
+					effLoadS := loadS / coldAmortize
+					queueWaitS := 0.0
+					if res.QueuedWaiting >= slots {
+						waves := res.QueuedWaiting / slots
+						turnS := math.Max(5.0, float64(estOut)/decodeTPS)
+						queueWaitS = float64(waves) * turnS
+					}
+					contentionS := 0.0
+					if routingMode == types.RoutingModeThroughput && res.QueuedWaiting > 0 && res.QueuedWaiting < slots {
+						_, curDecTPS, _ := effectiveRates(recipe, nil, res.QueuedWaiting)
+						if curDecTPS > 1 && decodeTPS > 1 && decodeTPS < curDecTPS {
+							if d := float64(estOut) * (1.0/decodeTPS - 1.0/curDecTPS); d > 0 {
+								contentionS += float64(res.QueuedWaiting) * d
+							}
+						}
+						contentionS += float64(res.QueuedWaiting) * 4.0
+					}
 					prefillS := float64(req.EstPromptTokens) / prefillTPS
 					decodeS := float64(estOut) / decodeTPS
-					total := loadS + prefillS + decodeS - qualityBonus
+					total := queueWaitS + effLoadS + prefillS + decodeS + contentionS - qualityBonus
 
 					ce.Eligible = true
 					ce.Busy = true
 					ce.UncachedTokens = req.EstPromptTokens
+					ce.QueueWaitS = round2(queueWaitS)
 					ce.LoadS = round2(loadS)
 					ce.PrefillS = round2(prefillS)
 					ce.DecodeS = round2(decodeS)
+					ce.ContentionS = round2(contentionS)
 					ce.QualityBonusS = round2(qualityBonus)
 					ce.TotalScoreS = round2(total)
 					ce.AssignedGPUs = append([]string(nil), res.GPUs...)
@@ -323,7 +412,8 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 				prefillTPS, decodeTPS, coldLoadS := effectiveRates(recipe, nil, 1)
 				prefillS := float64(req.EstPromptTokens) / prefillTPS
 				decodeS := float64(estOut) / decodeTPS
-				total := coldLoadS + prefillS + decodeS + placement.EvictCostS - qualityBonus
+				effLoadS := coldLoadS / coldAmortize
+				total := effLoadS + prefillS + decodeS + placement.EvictCostS - qualityBonus
 
 				ce.Eligible = true
 				ce.Warm = false
@@ -524,23 +614,60 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 	return plan
 }
 
-func estimateQueueWaitS(inst *types.InstanceState, decodeTPS float64, fallbackOut int) float64 {
-	if len(inst.InFlightEstRemainingS) > 0 {
-		minRem := inst.InFlightEstRemainingS[0]
-		for _, r := range inst.InFlightEstRemainingS[1:] {
-			if r < minRem {
-				minRem = r
-			}
-		}
-		if minRem > 0 {
-			return minRem
-		}
-	}
-	// Fallback estimate if no per-request remaining times recorded.
+func estimateQueueWaitS(inst *types.InstanceState, now time.Time, decodeTPS float64, fallbackOut int) float64 {
 	if decodeTPS <= 1 {
 		decodeTPS = 25
 	}
-	return math.Max(2.0, float64(fallbackOut)/decodeTPS*0.5)
+	defaultTurnS := math.Max(5.0, float64(fallbackOut)/decodeTPS)
+
+	var rems []float64
+	if len(inst.InFlightTurns) > 0 {
+		rems = make([]float64, 0, len(inst.InFlightTurns))
+		for _, turn := range inst.InFlightTurns {
+			elapsed := 0.0
+			if !turn.StartedAt.IsZero() && now.After(turn.StartedAt) {
+				elapsed = now.Sub(turn.StartedAt).Seconds()
+			}
+			var rem float64
+			if turn.EstTotalS > 0 && elapsed < turn.EstTotalS {
+				rem = math.Max(2.0, turn.EstTotalS-elapsed)
+			} else {
+				// Turn overran its initial estimate (e.g. long reasoning tail); scale
+				// remaining wait with elapsed time instead of assuming 0s.
+				rem = math.Min(90.0, math.Max(defaultTurnS, elapsed*0.5))
+			}
+			rems = append(rems, rem)
+		}
+	} else if len(inst.InFlightEstRemainingS) > 0 {
+		rems = make([]float64, 0, len(inst.InFlightEstRemainingS))
+		for _, r := range inst.InFlightEstRemainingS {
+			if r > 0 {
+				rems = append(rems, r)
+			}
+		}
+	}
+
+	if len(rems) == 0 {
+		base := math.Max(2.0, float64(fallbackOut)/decodeTPS*0.5)
+		if inst.QueuedWaiting > 0 {
+			return base + float64(inst.QueuedWaiting)*defaultTurnS
+		}
+		return base
+	}
+
+	sort.Float64s(rems)
+	pos := maxInt(0, inst.QueuedWaiting)
+	wave := pos / len(rems)
+	idx := pos % len(rems)
+	if wave == 0 {
+		return rems[idx]
+	}
+	avgRem := 0.0
+	for _, r := range rems {
+		avgRem += r
+	}
+	avgRem /= float64(len(rems))
+	return rems[idx] + float64(wave)*math.Max(defaultTurnS, avgRem)
 }
 
 func round2(v float64) float64 {

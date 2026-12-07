@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -481,7 +482,16 @@ func (s *Server) handleBudget(w http.ResponseWriter, r *http.Request) {
 		}
 		prio = config.CapPriority(key, parsed)
 	}
-	report, err := s.Engine.Budget(model, prio)
+	minContext := 0
+	if mcStr := strings.TrimSpace(r.URL.Query().Get("min_context")); mcStr != "" {
+		mc, err := strconv.Atoi(mcStr)
+		if err != nil || mc < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "min_context must be a non-negative integer"})
+			return
+		}
+		minContext = mc
+	}
+	report, err := s.Engine.BudgetWithContext(model, prio, minContext)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return

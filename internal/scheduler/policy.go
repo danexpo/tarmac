@@ -32,22 +32,30 @@ type Policy struct {
 	EWMAAlpha float64
 	// DefaultOutputTokens seeds T_out when a session has no observed output history yet.
 	DefaultOutputTokens map[types.Priority]int
+	// RoutingMode controls default scheduling strategy: "balanced" (quality-weighted latency)
+	// or "throughput" (maximize aggregate fleet T/S across all eligible quants/nodes).
+	RoutingMode types.RoutingMode
+	// ThroughputColdAmortize divides cold-start load time by this factor for multi-turn
+	// agent/batch sessions in throughput mode when warm nodes already carry load.
+	ThroughputColdAmortize float64
 }
 
 // DefaultPolicy returns sensible v1 defaults aligned with DESIGN.md v0.2.
 func DefaultPolicy() Policy {
 	return Policy{
-		EvictDecayTauS:        300.0,
-		EvictFloorS:           10.0,
-		QualityStepS:          3.0,
-		StickyHysteresisPct:   0.20,
-		StickyHysteresisS:     5.0,
-		ContextGreyZoneFactor: 1.15,
-		SpeculativeWarmup:     true,
-		WarmupCooldownS:       180.0,
-		WarmupUnusedTTLS:      300.0,
-		QueueAgingPerSec:      0.5,
-		EWMAAlpha:             0.30,
+		EvictDecayTauS:         300.0,
+		EvictFloorS:            10.0,
+		QualityStepS:           3.0,
+		StickyHysteresisPct:    0.20,
+		StickyHysteresisS:      5.0,
+		ContextGreyZoneFactor:  1.15,
+		SpeculativeWarmup:      true,
+		WarmupCooldownS:        180.0,
+		WarmupUnusedTTLS:       300.0,
+		QueueAgingPerSec:       0.5,
+		EWMAAlpha:              0.30,
+		RoutingMode:            types.RoutingModeBalanced,
+		ThroughputColdAmortize: 3.0,
 		DefaultOutputTokens: map[types.Priority]int{
 			types.PriorityInteractive: 400,
 			types.PriorityAgent:       700,

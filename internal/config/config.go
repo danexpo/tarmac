@@ -93,13 +93,14 @@ func (r *RateLimitSpec) Validate() error {
 
 // SchedulerConfig mirrors the scheduler: block. Unset fields keep DefaultSchedulerConfig values.
 type SchedulerConfig struct {
-	GlobalIdleTTLS      int     `yaml:"global_idle_ttl_s"`
-	SpeculativeWarmup   bool    `yaml:"speculative_warmup"`
-	WarmupCooldownS     int     `yaml:"warmup_cooldown_s"`
-	WarmupUnusedTTLS    int     `yaml:"warmup_unused_ttl_s"`
-	StickyHysteresisPct float64 `yaml:"sticky_hysteresis_pct"`
-	StickyHysteresisS   float64 `yaml:"sticky_hysteresis_s"`
-	SendLoadingState    bool    `yaml:"send_loading_state"`
+	GlobalIdleTTLS      int               `yaml:"global_idle_ttl_s"`
+	SpeculativeWarmup   bool              `yaml:"speculative_warmup"`
+	WarmupCooldownS     int               `yaml:"warmup_cooldown_s"`
+	WarmupUnusedTTLS    int               `yaml:"warmup_unused_ttl_s"`
+	StickyHysteresisPct float64           `yaml:"sticky_hysteresis_pct"`
+	StickyHysteresisS   float64           `yaml:"sticky_hysteresis_s"`
+	SendLoadingState    bool              `yaml:"send_loading_state"`
+	RoutingMode         types.RoutingMode `yaml:"routing_mode,omitempty"`
 }
 
 // DefaultSchedulerConfig returns the documented defaults from DESIGN.md §4.2.
@@ -112,6 +113,7 @@ func DefaultSchedulerConfig() SchedulerConfig {
 		StickyHysteresisPct: 20,
 		StickyHysteresisS:   5.0,
 		SendLoadingState:    true,
+		RoutingMode:         types.RoutingModeBalanced,
 	}
 }
 
@@ -304,6 +306,8 @@ func (s SchedulerConfig) validate() error {
 		return errors.New("sticky_hysteresis_pct must be within [0, 100]")
 	case s.StickyHysteresisS < 0:
 		return errors.New("sticky_hysteresis_s must be >= 0")
+	case s.RoutingMode != types.RoutingModeUnset && s.RoutingMode != types.RoutingModeBalanced && s.RoutingMode != types.RoutingModeThroughput:
+		return fmt.Errorf("routing_mode %q is invalid (want balanced or throughput)", s.RoutingMode)
 	}
 	return nil
 }

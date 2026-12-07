@@ -59,6 +59,41 @@ func (p *Priority) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
+// RoutingMode controls how Decide() balances quant quality against multi-node fleet throughput.
+type RoutingMode string
+
+const (
+	RoutingModeUnset      RoutingMode = ""
+	RoutingModeBalanced   RoutingMode = "balanced"
+	RoutingModeThroughput RoutingMode = "throughput"
+)
+
+func ParseRoutingMode(s string) (RoutingMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "":
+		return RoutingModeUnset, nil
+	case "balanced", "quality":
+		return RoutingModeBalanced, nil
+	case "throughput", "max-tps", "max_tps", "spread":
+		return RoutingModeThroughput, nil
+	default:
+		return RoutingModeUnset, fmt.Errorf("unknown routing_mode %q (want balanced or throughput)", s)
+	}
+}
+
+func (m *RoutingMode) UnmarshalYAML(value *yaml.Node) error {
+	var s string
+	if err := value.Decode(&s); err != nil {
+		return err
+	}
+	parsed, err := ParseRoutingMode(s)
+	if err != nil {
+		return err
+	}
+	*m = parsed
+	return nil
+}
+
 // ProtocolKind identifies the inbound data-plane API protocol.
 type ProtocolKind string
 
@@ -121,6 +156,7 @@ type AliasSpec struct {
 	PinRecipe        string       `yaml:"pin_recipe,omitempty" json:"pin_recipe,omitempty"`
 	ContextOverride  int          `yaml:"context_override,omitempty" json:"context_override,omitempty"`
 	PriorityOverride Priority     `yaml:"priority_override,omitempty" json:"priority_override,omitempty"`
+	RoutingMode      RoutingMode  `yaml:"routing_mode,omitempty" json:"routing_mode,omitempty"`
 	ExtraRecipes     []string     `yaml:"extra_recipes,omitempty" json:"extra_recipes,omitempty"`
 	Client           *ClientHints `yaml:"client,omitempty" json:"client,omitempty"`
 }
@@ -132,6 +168,7 @@ type ModelSpec struct {
 	Listed       bool                 `yaml:"listed" json:"listed"`
 	Guaranteed   Envelope             `yaml:"guaranteed" json:"guaranteed"`
 	QualityOrder []string             `yaml:"quality_order" json:"quality_order"`
+	RoutingMode  RoutingMode          `yaml:"routing_mode,omitempty" json:"routing_mode,omitempty"`
 	Aliases      map[string]AliasSpec `yaml:"aliases,omitempty" json:"aliases,omitempty"`
 	// FallbackModels lists other models (primary IDs or aliases), in order, that the
 	// proxy may cascade to when this model cannot be scheduled or fails before the
@@ -285,6 +322,14 @@ type SessionCacheEntry struct {
 	LastUsed     time.Time `json:"last_used"`
 }
 
+// InFlightTurn records live timing for one active request on an instance so queue-wait
+// estimation accounts for elapsed time and long-running reasoning turns.
+type InFlightTurn struct {
+	RequestID string    `json:"request_id"`
+	StartedAt time.Time `json:"started_at"`
+	EstTotalS float64   `json:"est_total_s"`
+}
+
 // InstanceState combines agent-reported lifecycle telemetry with coordinator-owned admission counts.
 type InstanceState struct {
 	ID                       string              `json:"id"`
@@ -304,6 +349,8 @@ type InstanceState struct {
 	InFlight                 int                 `json:"in_flight"`
 	InFlightCtxTokens        int                 `json:"in_flight_ctx_tokens"`
 	InFlightEstRemainingS    []float64           `json:"in_flight_est_remaining_s,omitempty"`
+	InFlightTurns            []InFlightTurn      `json:"in_flight_turns,omitempty"`
+	QueuedWaiting            int                 `json:"queued_waiting,omitempty"`
 	SlotsTotal               int                 `json:"slots_total"`
 	InteractiveReservedSlots int                 `json:"interactive_reserved_slots"`
 	Rates                    RateEWMA            `json:"rates"`
@@ -337,6 +384,7 @@ type Reservation struct {
 	EvictInstances []string  `json:"evict_instances,omitempty"`
 	Speculative    bool      `json:"speculative"`
 	CreatedAt      time.Time `json:"created_at"`
+	QueuedWaiting  int       `json:"queued_waiting,omitempty"`
 }
 
 // NodeState is the coordinator's merged view of one machine.
@@ -370,6 +418,7 @@ type Request struct {
 	HasTools        bool          `json:"has_tools"`
 	PinNode         string        `json:"pin_node,omitempty"`
 	PinRecipe       string        `json:"pin_recipe,omitempty"`
+	RoutingMode     RoutingMode   `json:"routing_mode,omitempty"`
 	MaxWait         time.Duration `json:"max_wait,omitempty"`
 }
 
@@ -399,6 +448,7 @@ type CandidateExplain struct {
 	LoadS          float64  `json:"load_s"`
 	PrefillS       float64  `json:"prefill_s"`
 	DecodeS        float64  `json:"decode_s"`
+	ContentionS    float64  `json:"contention_s,omitempty"`
 	EvictCostS     float64  `json:"evict_cost_s"`
 	QualityBonusS  float64  `json:"quality_bonus_s"`
 	TotalScoreS    float64  `json:"total_score_s"`
@@ -411,6 +461,7 @@ type ExplainRecord struct {
 	RequestID     string             `json:"request_id"`
 	ResolvedModel string             `json:"resolved_model"`
 	Priority      Priority           `json:"priority"`
+	RoutingMode   RoutingMode        `json:"routing_mode,omitempty"`
 	Action        DecisionAction     `json:"action"`
 	ChosenNode    string             `json:"chosen_node,omitempty"`
 	ChosenRecipe  string             `json:"chosen_recipe,omitempty"`

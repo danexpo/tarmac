@@ -587,3 +587,25 @@ func TestExtractOpenAIEmbeddingsAndCompletions(t *testing.T) {
 		t.Fatalf("expected invalid request for missing completions prompt, got %v", err)
 	}
 }
+
+func TestExtractRoutingModeHeader(t *testing.T) {
+	h := http.Header{}
+	h.Set(HeaderRoutingMode, "throughput")
+	req := extract(t, types.ProtocolOpenAIChat, h, map[string]any{
+		"model":    "qwen4",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if req.RoutingMode != types.RoutingModeThroughput {
+		t.Fatalf("RoutingMode = %q, want throughput", req.RoutingMode)
+	}
+
+	bad := http.Header{}
+	bad.Set(HeaderRoutingMode, "warp-speed")
+	body := mustJSON(t, map[string]any{
+		"model":    "qwen4",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if _, err := Extract(types.ProtocolOpenAIChat, bad, body, "k", secret, now, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("expected invalid request for bad %s header, got %v", HeaderRoutingMode, err)
+	}
+}

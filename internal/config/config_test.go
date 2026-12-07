@@ -935,3 +935,38 @@ func TestClientHintsValidation(t *testing.T) {
 		t.Fatalf("expected valid client hints to parse, got %v", err)
 	}
 }
+
+func TestRoutingModeConfigParsing(t *testing.T) {
+	yml := strings.Replace(designConfig,
+		"  send_loading_state: true",
+		"  send_loading_state: true\n  routing_mode: throughput", 1)
+	yml = strings.Replace(yml,
+		`    quality_order: ["qwen4-v100-fnfl", "qwen4-pc-fnfl", "qwen4-pc-q4"]`,
+		"    quality_order: [\"qwen4-v100-fnfl\", \"qwen4-pc-fnfl\", \"qwen4-pc-q4\"]\n    routing_mode: balanced", 1)
+	yml = strings.Replace(yml,
+		`      qwen4-35b-a3b: { pin_recipe: "qwen4-pc-q4" }`,
+		"      qwen4-35b-a3b: { pin_recipe: \"qwen4-pc-q4\" }\n      qwen4-max-tps: { routing_mode: max-tps }", 1)
+
+	cfg, err := ParseCoordinatorConfigWithOptions([]byte(yml), t.TempDir(), LoadOptions{AllowMissingSecrets: true})
+	if err != nil {
+		t.Fatalf("expected valid routing_mode config, got %v", err)
+	}
+	if cfg.Scheduler.RoutingMode != types.RoutingModeThroughput {
+		t.Fatalf("scheduler routing_mode = %q, want throughput", cfg.Scheduler.RoutingMode)
+	}
+	rmBase, ok := ResolveModel(cfg, "qwen4")
+	if !ok || rmBase.RoutingMode != types.RoutingModeBalanced {
+		t.Fatalf("qwen4 routing_mode = %q, want balanced", rmBase.RoutingMode)
+	}
+	rmAlias, ok := ResolveModel(cfg, "qwen4-max-tps")
+	if !ok || rmAlias.RoutingMode != types.RoutingModeThroughput {
+		t.Fatalf("qwen4-max-tps routing_mode = %q, want throughput", rmAlias.RoutingMode)
+	}
+
+	bad := strings.Replace(designConfig,
+		"  send_loading_state: true",
+		"  send_loading_state: true\n  routing_mode: turbo", 1)
+	if _, err := ParseCoordinatorConfigWithOptions([]byte(bad), t.TempDir(), LoadOptions{AllowMissingSecrets: true}); err == nil || !strings.Contains(err.Error(), "routing_mode") {
+		t.Fatalf("expected invalid routing_mode error, got %v", err)
+	}
+}
