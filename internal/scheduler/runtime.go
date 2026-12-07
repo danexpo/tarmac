@@ -246,6 +246,7 @@ type ExternalSync struct {
 	Healthy    bool
 	NodeHealth types.NodeHealth
 	SlotsTotal int
+	SlotsBusy  int
 	DecodeTPS  float64
 	PrefillTPS float64
 	LastReused int
@@ -337,12 +338,15 @@ func (e *Engine) SyncExternalInstance(sync ExternalSync) []types.Plan {
 	}
 
 	// Blend observed telemetry speeds into concurrency-bucketed EWMA (seeded from priors).
+	// Telemetry DecodeTPS is aggregate across active slots; convert to per-slot before
+	// blending into Rates.DecodeTPS[bucket] (which Decide() uses as per-request speed).
 	alpha := e.policy.EWMAAlpha
 	if alpha <= 0 || alpha > 1 {
 		alpha = 0.3
 	}
 	teleAlpha := alpha * 0.5
-	bucket := types.ConcurrencyBucket(maxInt(1, inst.InFlight))
+	activeSlots := maxInt(1, maxInt(inst.InFlight, sync.SlotsBusy))
+	bucket := types.ConcurrencyBucket(activeSlots)
 	if inst.Rates.DecodeTPS == nil {
 		inst.Rates.DecodeTPS = make(map[int]float64)
 	}
@@ -351,10 +355,11 @@ func (e *Engine) SyncExternalInstance(sync ExternalSync) []types.Plan {
 	}
 	var priorPrefill, priorDecode float64
 	if hasRecipe {
-		priorPrefill, priorDecode, _ = effectiveRates(recipe, nil, bucket)
+		priorPrefill, priorDecode, _ = effectiveRates(recipe, nil, activeSlots)
 	}
 	if sync.DecodeTPS > 1 {
-		blendRate(inst.Rates.DecodeTPS, bucket, priorDecode, sync.DecodeTPS, teleAlpha)
+		perSlotDecode := sync.DecodeTPS / float64(activeSlots)
+		blendRate(inst.Rates.DecodeTPS, bucket, priorDecode, perSlotDecode, teleAlpha)
 	}
 	if sync.PrefillTPS > 10 {
 		blendRate(inst.Rates.PrefillTPS, bucket, priorPrefill, sync.PrefillTPS, teleAlpha)
@@ -503,7 +508,7 @@ func (e *Engine) statusSnapshotLocked() StatusSnapshot {
 				Model:          inst.Model,
 				Service:        inst.Service,
 				Status:         inst.Status,
-				Upstream:       rec.Protocol.Upstream,
+				Upstream:       firstNonEmpty(inst.UpstreamURL, rec.Protocol.Upstream),
 				AllocatedGPUs:  append([]string(nil), inst.AllocatedGPUs...),
 				InFlight:       inst.InFlight,
 				SlotsTotal:     inst.SlotsTotal,

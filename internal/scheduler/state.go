@@ -42,6 +42,7 @@ type ResolvedTarget struct {
 	QualityRank      map[string]int // lower is better (0 = highest quality)
 	PinRecipe        string
 	PriorityOverride types.Priority
+	RoutingMode      types.RoutingMode
 	ContextOverride  int
 }
 
@@ -85,6 +86,7 @@ func buildResolvedTarget(m types.ModelSpec, alias *types.AliasSpec) ResolvedTarg
 		Guaranteed:      m.Guaranteed,
 		EligibleRecipes: make(map[string]bool),
 		QualityRank:     make(map[string]int),
+		RoutingMode:     m.RoutingMode,
 	}
 	for idx, r := range m.QualityOrder {
 		rt.EligibleRecipes[r] = true
@@ -93,6 +95,9 @@ func buildResolvedTarget(m types.ModelSpec, alias *types.AliasSpec) ResolvedTarg
 	if alias != nil {
 		rt.PinRecipe = alias.PinRecipe
 		rt.PriorityOverride = alias.PriorityOverride
+		if alias.RoutingMode != types.RoutingModeUnset {
+			rt.RoutingMode = alias.RoutingMode
+		}
 		rt.ContextOverride = alias.ContextOverride
 		for _, r := range alias.ExtraRecipes {
 			rt.EligibleRecipes[r] = true

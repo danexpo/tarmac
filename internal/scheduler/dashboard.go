@@ -394,7 +394,7 @@ func (e *Engine) DashboardSnapshot() DashboardSnapshot {
 		}
 		for _, inst := range n.Instances {
 			if inst.InFlight > 0 {
-				totalDec += inst.DecodeTPS
+				totalDec += inst.DecodeTPS * float64(inst.InFlight)
 				totalPre += inst.PrefillTPS
 			}
 		}

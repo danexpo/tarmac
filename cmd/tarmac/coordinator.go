@@ -145,6 +145,7 @@ func newCoordinatorApp(cfgPath, recipesDir string, pollInterval time.Duration, l
 				Healthy:    snap.Healthy,
 				NodeHealth: health,
 				SlotsTotal: snap.SlotsTotal,
+				SlotsBusy:  snap.SlotsBusy,
 				DecodeTPS:  snap.DecodeTPS,
 				PrefillTPS: snap.PrefillTPS,
 				LastPrompt: snap.LastPromptTokens,
@@ -347,6 +348,9 @@ func policyFromConfig(sc config.SchedulerConfig) scheduler.Policy {
 	}
 	if sc.StickyHysteresisS > 0 {
 		pol.StickyHysteresisS = sc.StickyHysteresisS
+	}
+	if sc.RoutingMode != types.RoutingModeUnset {
+		pol.RoutingMode = sc.RoutingMode
 	}
 	return pol
 }

@@ -240,3 +240,33 @@ func TestCatalogEndpointAuthAndPayload(t *testing.T) {
 		t.Fatalf("expected qwen4 in catalog, got %+v", body)
 	}
 }
+
+func TestBudgetEndpointMinContextQueryParam(t *testing.T) {
+	srv, _ := newTestServer(t, "http://127.0.0.1:1")
+	h := srv.Handler()
+
+	// Valid min_context
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/tarmac/budget?model=qwen4&priority=agent&min_context=65536", nil)
+	req.Header.Set("Authorization", "Bearer sk-swarm")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on budget with min_context, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var rep scheduler.BudgetReport
+	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+		t.Fatalf("decode budget: %v", err)
+	}
+	if rep.MinContext != 65536 {
+		t.Fatalf("MinContext = %d, want 65536", rep.MinContext)
+	}
+
+	// Invalid min_context -> 400
+	badRec := httptest.NewRecorder()
+	badReq := httptest.NewRequest(http.MethodGet, "/v1/tarmac/budget?model=qwen4&min_context=-10", nil)
+	badReq.Header.Set("Authorization", "Bearer sk-swarm")
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative min_context, got %d", badRec.Code)
+	}
+}

@@ -33,8 +33,11 @@ type BudgetLane struct {
 type BudgetReport struct {
 	Model                  string       `json:"model"`
 	Priority               string       `json:"priority"`
+	MinContext             int          `json:"min_context,omitempty"`
 	RecommendedConcurrency int          `json:"recommended_concurrency"`
 	RecommendedSubagents   int          `json:"recommended_subagents"`
+	GuaranteedConcurrency  int          `json:"guaranteed_concurrency,omitempty"`
+	GuaranteedSubagents    int          `json:"guaranteed_subagents,omitempty"`
 	ActiveRequests         int          `json:"active_requests"`
 	Lanes                  []BudgetLane `json:"lanes"`
 	Notes                  []string     `json:"notes,omitempty"`
@@ -54,8 +57,13 @@ type activeReq struct {
 }
 
 type queuedReq struct {
-	req      types.Request
-	queuedAt time.Time
+	req              types.Request
+	queuedAt         time.Time
+	targetInstanceID string
+	waitingNode      string
+	waitingRecipe    string
+	startedNode      string
+	startedRecipe    string
 }
 
 // Engine serializes scheduling, reservations, in-flight admission counts,
@@ -136,15 +144,47 @@ func (e *Engine) SetNow(now time.Time) {
 func (e *Engine) Submit(req types.Request) types.Plan {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.submitLocked(req, true)
+	e.syncQueuedWaitingLocked(e.queue, "")
+	return e.submitLocked(req, true, nil)
 }
 
-func (e *Engine) submitLocked(req types.Request, enqueueIfQueued bool) types.Plan {
+func (e *Engine) submitLocked(req types.Request, enqueueIfQueued bool, holdItem *queuedReq) types.Plan {
 	e.tickNowLocked()
 	if !req.Arrival.IsZero() && req.Arrival.After(e.state.Now) {
 		e.state.Now = req.Arrival
 	}
 	plan := Decide(e.state, req, e.policy)
+
+	// Cold-start affinity & anti-stealing: if this queued request specifically triggered a
+	// cold start on (startedNode, startedRecipe), do not let drainQueue immediately steal it
+	// onto a different warm instance that already carries active load:
+	//   - while still booting (<=15s left): hold for the booting instance;
+	//   - once ready with a free slot: honor the cold start so the new node warms its KV cache.
+	if holdItem != nil && plan.Action == types.ActionRoute &&
+		holdItem.startedNode != "" && holdItem.startedRecipe != "" &&
+		plan.TargetNodeID != holdItem.startedNode {
+		if readyCand, ok := e.readyStartedCandidateLocked(holdItem, plan); ok {
+			plan.TargetNodeID = holdItem.startedNode
+			plan.TargetRecipe = holdItem.startedRecipe
+			plan.TargetInstanceID = readyCand.InstanceID
+			plan.AssignedGPUs = append([]string(nil), readyCand.AssignedGPUs...)
+			plan.SpeculativeWarmup = nil
+			plan.Explain.ChosenNode = holdItem.startedNode
+			plan.Explain.ChosenRecipe = holdItem.startedRecipe
+			plan.Explain.Reason = fmt.Sprintf("routed to newly ready cold start %s/%s (score %.1fs)", holdItem.startedNode, holdItem.startedRecipe, readyCand.TotalScoreS)
+		} else if e.shouldHoldForBootingStartLocked(holdItem, plan) {
+			altNode := plan.TargetNodeID
+			plan.Action = types.ActionQueue
+			plan.TargetNodeID = holdItem.startedNode
+			plan.TargetRecipe = holdItem.startedRecipe
+			plan.TargetInstanceID = ""
+			plan.Explain.Action = types.ActionQueue
+			plan.Explain.ChosenNode = holdItem.startedNode
+			plan.Explain.ChosenRecipe = holdItem.startedRecipe
+			plan.Explain.Reason = fmt.Sprintf("holding for booting cold start %s/%s instead of stacking onto busy %s", holdItem.startedNode, holdItem.startedRecipe, altNode)
+		}
+	}
+
 	e.recordExplainLocked(plan.Explain)
 
 	switch plan.Action {
@@ -158,23 +198,144 @@ func (e *Engine) submitLocked(req types.Request, enqueueIfQueued bool) types.Pla
 		e.reserveStartLocked(plan)
 		// Queue this request until MarkInstanceReady transitions the new instance to ready.
 		if enqueueIfQueued {
-			e.enqueueLocked(req)
+			e.enqueueLocked(queuedReq{
+				req:           req,
+				queuedAt:      e.state.Now,
+				startedNode:   plan.TargetNodeID,
+				startedRecipe: plan.TargetRecipe,
+			})
 		}
 
 	case types.ActionQueue:
 		if enqueueIfQueued {
-			e.enqueueLocked(req)
+			e.enqueueLocked(queuedReq{
+				req:              req,
+				queuedAt:         e.state.Now,
+				targetInstanceID: plan.TargetInstanceID,
+				waitingNode:      plan.TargetNodeID,
+				waitingRecipe:    plan.TargetRecipe,
+			})
 		}
 	}
 
 	return plan
 }
 
-func (e *Engine) enqueueLocked(req types.Request) {
-	e.queue = append(e.queue, queuedReq{req: req, queuedAt: e.state.Now})
-	if req.ID != "" {
-		if _, exists := e.waiters[req.ID]; !exists {
-			e.waiters[req.ID] = make(chan types.Plan, 1)
+func (e *Engine) readyStartedCandidateLocked(item *queuedReq, plan types.Plan) (types.CandidateExplain, bool) {
+	// Only prefer the newly booted instance when the alternative warm node is already busy with other turns.
+	altBusy := false
+	if altNode := e.state.Nodes[plan.TargetNodeID]; altNode != nil {
+		if altInst := altNode.Instances[plan.TargetInstanceID]; altInst != nil && altInst.InFlight > 0 {
+			altBusy = true
+		}
+	}
+	if !altBusy {
+		return types.CandidateExplain{}, false
+	}
+	for _, ce := range plan.Explain.Candidates {
+		if ce.NodeID == item.startedNode && ce.Recipe == item.startedRecipe &&
+			ce.Eligible && ce.Warm && !ce.Busy && ce.InstanceID != "" {
+			return ce, true
+		}
+	}
+	return types.CandidateExplain{}, false
+}
+
+func (e *Engine) shouldHoldForBootingStartLocked(item *queuedReq, plan types.Plan) bool {
+	startNode := e.state.Nodes[item.startedNode]
+	if startNode == nil || startNode.Health != types.NodeHealthy {
+		return false
+	}
+	recipe, hasRecipe := startNode.AvailableRecipes[item.startedRecipe]
+	_, _, coldLoadS := effectiveRates(recipe, nil, 1)
+	if !hasRecipe {
+		coldLoadS = 10
+	}
+
+	booting := false
+	remLoadS := coldLoadS
+	for _, res := range startNode.PendingReservations {
+		if res.Recipe == item.startedRecipe {
+			booting = true
+			if e.state.Now.After(res.CreatedAt) {
+				remLoadS = coldLoadS - e.state.Now.Sub(res.CreatedAt).Seconds()
+			}
+			break
+		}
+	}
+	if !booting {
+		for _, inst := range startNode.Instances {
+			if inst.Recipe == item.startedRecipe && inst.Status == types.InstanceStarting {
+				booting = true
+				if !inst.LoadedAt.IsZero() && e.state.Now.After(inst.LoadedAt) {
+					remLoadS = coldLoadS - e.state.Now.Sub(inst.LoadedAt).Seconds()
+				}
+				break
+			}
+		}
+	}
+	if !booting || remLoadS > 15.0 {
+		return false
+	}
+
+	// Only hold when the alternative warm instance is already under active load (or has other waiters),
+	// so a quiet idle warm node can still absorb a slow cold start.
+	if altNode := e.state.Nodes[plan.TargetNodeID]; altNode != nil {
+		if altInst := altNode.Instances[plan.TargetInstanceID]; altInst != nil {
+			if altInst.InFlight > 0 {
+				return true
+			}
+		}
+	}
+	return len(e.queue) > 1
+}
+
+func (e *Engine) syncQueuedWaitingLocked(items []queuedReq, excludeReqID string) {
+	for _, node := range e.state.Nodes {
+		for _, inst := range node.Instances {
+			inst.QueuedWaiting = 0
+		}
+		for _, res := range node.PendingReservations {
+			res.QueuedWaiting = 0
+		}
+	}
+	for _, item := range items {
+		if item.req.ID != "" && item.req.ID == excludeReqID {
+			continue
+		}
+		if item.targetInstanceID != "" {
+			for _, node := range e.state.Nodes {
+				if inst, ok := node.Instances[item.targetInstanceID]; ok {
+					inst.QueuedWaiting++
+					break
+				}
+			}
+			continue
+		}
+		wNode := item.waitingNode
+		wRecipe := item.waitingRecipe
+		if wNode == "" {
+			wNode = item.startedNode
+			wRecipe = item.startedRecipe
+		}
+		if wNode != "" && wRecipe != "" {
+			if node := e.state.Nodes[wNode]; node != nil {
+				for _, res := range node.PendingReservations {
+					if res.Recipe == wRecipe {
+						res.QueuedWaiting++
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+func (e *Engine) enqueueLocked(item queuedReq) {
+	e.queue = append(e.queue, item)
+	if item.req.ID != "" {
+		if _, exists := e.waiters[item.req.ID]; !exists {
+			e.waiters[item.req.ID] = make(chan types.Plan, 1)
 		}
 	}
 }
@@ -226,6 +387,11 @@ func (e *Engine) reserveWarmSlotLocked(req types.Request, plan types.Plan) {
 	inst.InFlight++
 	inst.InFlightCtxTokens += ctxTokens
 	inst.InFlightEstRemainingS = append(inst.InFlightEstRemainingS, estRemS)
+	inst.InFlightTurns = append(inst.InFlightTurns, types.InFlightTurn{
+		RequestID: req.ID,
+		StartedAt: e.state.Now,
+		EstTotalS: estRemS,
+	})
 	inst.LastUsed = e.state.Now
 	inst.IdleFor = 0
 	inst.SpeculativeUnused = false
@@ -341,6 +507,7 @@ func (e *Engine) Complete(reqID string, obs CompletionObs) []types.Plan {
 			inst.InFlight = maxInt(0, inst.InFlight-1)
 			inst.InFlightCtxTokens = maxInt(0, inst.InFlightCtxTokens-ar.ctxTokens)
 			inst.InFlightEstRemainingS = removeFirstFloat(inst.InFlightEstRemainingS, ar.estRemS)
+			inst.InFlightTurns = removeInFlightTurn(inst.InFlightTurns, reqID)
 			inst.LastUsed = e.state.Now
 
 			if !obs.Failed {
@@ -572,6 +739,12 @@ func (e *Engine) Explain(reqID string) (types.ExplainRecord, bool) {
 
 // Budget computes live safe concurrency for swarm orchestrators (GET /v1/tarmac/budget).
 func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error) {
+	return e.BudgetWithContext(model, prio, 0)
+}
+
+// BudgetWithContext computes live safe concurrency filtered to lanes supporting at least
+// minContext tokens (0 = include all lanes, while still reporting guaranteed_concurrency).
+func (e *Engine) BudgetWithContext(model string, prio types.Priority, minContext int) (BudgetReport, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -581,6 +754,9 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 	}
 	if prio == types.PriorityUnset {
 		prio = types.PriorityBatch
+	}
+	if minContext < 0 {
+		minContext = 0
 	}
 
 	// Honor alias pin and coordinator-level model pin so budget matches Decide().
@@ -595,9 +771,15 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 		}
 	}
 
+	guaranteedCtx := target.Guaranteed.Context
+	if target.ContextOverride > 0 {
+		guaranteedCtx = target.ContextOverride
+	}
+
 	report := BudgetReport{
 		Model:          target.ModelID,
 		Priority:       prio.String(),
+		MinContext:     minContext,
 		ActiveRequests: len(e.active),
 	}
 
@@ -659,6 +841,13 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 		// Pass 1: warm ready instances (already placed on disjoint resources).
 		for _, rName := range recipeNames {
 			recipe := node.AvailableRecipes[rName]
+			if minContext > 0 && recipe.Capabilities.Context > 0 && recipe.Capabilities.Context < minContext {
+				report.Notes = append(report.Notes, fmt.Sprintf(
+					"%s/%s excluded (max_context %d < min_context %d)",
+					node.ID, rName, recipe.Capabilities.Context, minContext,
+				))
+				continue
+			}
 			var warmInst *types.InstanceState
 			for _, inst := range node.Instances {
 				if inst.Recipe == rName && inst.Status == types.InstanceReady {
@@ -697,12 +886,41 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 					EstDecodeTPS: round2(decTPS),
 				})
 				report.RecommendedConcurrency += free
+				if guaranteedCtx <= 0 || recipe.Capabilities.Context >= guaranteedCtx {
+					report.GuaranteedConcurrency += free
+				} else if free > 0 && minContext == 0 {
+					report.Notes = append(report.Notes, fmt.Sprintf(
+						"%s/%s caps at %d ctx (< guaranteed %d); use min_context= for long-context swarms",
+						node.ID, rName, recipe.Capabilities.Context, guaranteedCtx,
+					))
+				}
 				continue
 			}
 
-			// Cold check: free capacity only (swarms shouldn't count evictions as guaranteed budget).
+			// External recipes cannot be cold-started by Tarmac.
+			if recipe.Lifecycle.Driver == "external" {
+				continue
+			}
+
+			// Cold check: free capacity only (unless minContext > 0 allows evicting an idle shorter-context occupant).
 			placement := findColdPlacement(node, recipe, e.state.Now, e.policy)
-			if placement.OK && len(placement.EvictVictims) == 0 {
+			allowIdleSwap := false
+			if placement.OK && len(placement.EvictVictims) > 0 && minContext > 0 {
+				allowIdleSwap = true
+				for _, vid := range placement.EvictVictims {
+					vInst := node.Instances[vid]
+					if vInst == nil || vInst.InFlight > 0 {
+						allowIdleSwap = false
+						break
+					}
+					vRec := node.AvailableRecipes[vInst.Recipe]
+					if vRec.Capabilities.Context >= minContext {
+						allowIdleSwap = false
+						break
+					}
+				}
+			}
+			if placement.OK && (len(placement.EvictVictims) == 0 || allowIdleSwap) {
 				coldCands = append(coldCands, coldCand{name: rName, recipe: recipe, placement: placement})
 			}
 		}
@@ -763,10 +981,19 @@ func (e *Engine) Budget(model string, prio types.Priority) (BudgetReport, error)
 				EstDecodeTPS: round2(decTPS),
 			})
 			report.RecommendedConcurrency += slots
+			if guaranteedCtx <= 0 || cc.recipe.Capabilities.Context >= guaranteedCtx {
+				report.GuaranteedConcurrency += slots
+			} else if slots > 0 && minContext == 0 {
+				report.Notes = append(report.Notes, fmt.Sprintf(
+					"%s/%s caps at %d ctx (< guaranteed %d); use min_context= for long-context swarms",
+					node.ID, cc.name, cc.recipe.Capabilities.Context, guaranteedCtx,
+				))
+			}
 		}
 	}
 
 	report.RecommendedSubagents = maxInt(0, report.RecommendedConcurrency-1)
+	report.GuaranteedSubagents = maxInt(0, report.GuaranteedConcurrency-1)
 	report.Notes = append(report.Notes, "recommended_subagents reserves 1 slot for the calling coordinator (tool calls run between turns when active_requests excludes the caller)")
 
 	return report, nil
@@ -788,17 +1015,26 @@ func (e *Engine) drainQueueLocked() []types.Plan {
 	var dispatched []types.Plan
 	remaining := make([]queuedReq, 0, len(e.queue))
 
-	for _, item := range e.queue {
-		plan := e.submitLocked(item.req, false)
+	for i := range e.queue {
+		item := e.queue[i]
+		// Reflect higher-priority requests already kept queued ahead of this item.
+		e.syncQueuedWaitingLocked(remaining, item.req.ID)
+		plan := e.submitLocked(item.req, false, &item)
 		switch plan.Action {
 		case types.ActionRoute:
 			dispatched = append(dispatched, plan)
 			e.notifyWaiterLocked(item.req.ID, plan)
 		case types.ActionStartAndRoute:
 			// Start triggered; keep request queued until instance reports ready.
+			item.startedNode = plan.TargetNodeID
+			item.startedRecipe = plan.TargetRecipe
+			item.targetInstanceID = ""
 			dispatched = append(dispatched, plan)
 			remaining = append(remaining, item)
 		case types.ActionQueue:
+			item.targetInstanceID = plan.TargetInstanceID
+			item.waitingNode = plan.TargetNodeID
+			item.waitingRecipe = plan.TargetRecipe
 			remaining = append(remaining, item)
 		case types.ActionReject:
 			dispatched = append(dispatched, plan)
@@ -806,6 +1042,7 @@ func (e *Engine) drainQueueLocked() []types.Plan {
 		}
 	}
 	e.queue = remaining
+	e.syncQueuedWaitingLocked(e.queue, "")
 	return dispatched
 }
 
@@ -854,6 +1091,15 @@ func blendRate(rates map[int]float64, bucket int, prior, sample, alpha float64) 
 func removeFirstFloat(slice []float64, target float64) []float64 {
 	for i, v := range slice {
 		if v == target {
+			return append(slice[:i], slice[i+1:]...)
+		}
+	}
+	return slice
+}
+
+func removeInFlightTurn(slice []types.InFlightTurn, reqID string) []types.InFlightTurn {
+	for i, t := range slice {
+		if t.RequestID == reqID {
 			return append(slice[:i], slice[i+1:]...)
 		}
 	}

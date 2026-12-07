@@ -55,7 +55,7 @@ The dashboard is **read-only by default** for safe LAN viewing. Click **Admin** 
 
 ## Under the Hood
 
-- **ETA & KV-cache-aware scheduling:** Ranks warm and cold placements across nodes by predicted completion time using concurrency-bucketed EWMA prefill/decode telemetry, pooled KV-cache headroom, sticky cumulative prefix-hash affinity (HMAC-SHA256), and cache-value eviction decay.
+- **ETA & KV-cache-aware scheduling (balanced & throughput modes):** Ranks warm and cold placements across nodes by predicted completion time using per-slot concurrency-bucketed EWMA prefill/decode telemetry, live overrun-aware queue wait estimation, pooled KV-cache headroom, sticky cumulative prefix-hash affinity (HMAC-SHA256), and cache-value eviction decay. Set `routing_mode: throughput` (globally, per model/alias, or via `X-Tarmac-Routing-Mode`) to maximize aggregate fleet tok/s across all eligible quants while keeping sessions sticky to their warm node.
 - **Guaranteed capability envelopes:** Enforces required context window, vision, and tool-calling constraints per logical model and alias so oversized or multimodal turns never hit an under-provisioned backend.
 - **Priority QoS, fallback cascading & rate limits:** `interactive`, `agent`, and `batch` priority classes with interactive slot reservation, global aging queue, first-byte failover, `fallback_models` cascading (with cycle validation & `X-Tarmac-Fallback-From`), and per-API-key RPM/TPM rate limits + UTC daily token budgets.
 - **Cross-platform 4-vendor node agents:**
@@ -175,8 +175,8 @@ tarmac gate diff [--ledger PATH] [--model ID] [--fail-on-regression]
                                                    # Compare two gate runs & flag regressions/metric deltas
 tarmac gate history [--ledger PATH] [--last 20]    # View recent gate runs from the JSONL ledger
 tarmac status [--json]                             # Fleet nodes, GPUs, instances, speeds, leases
-tarmac budget --model <id> [--priority agent|batch|interactive]
-                                                   # Live concurrency & recommended_subagents
+tarmac budget --model <id> [--priority agent|batch|interactive] [--min-context N]
+                                                   # Live concurrency, guaranteed_concurrency & recommended_subagents
 tarmac explain <req-id> [--json]                   # Full routing decision trace for a request ID
 tarmac lease --node <id> [--all-gpus | --gpu-count N | --gpu PCI] \
              [--for label] [--ttl S] [--restore] [--scope] [-- <cmd...>]

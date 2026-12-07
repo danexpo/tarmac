@@ -208,6 +208,7 @@ func runBudget(args []string) error {
 	kf := fs.String("key-file", "", "API key file")
 	model := fs.String("model", "", "logical model ID")
 	prio := fs.String("priority", "agent", "priority class (batch|agent|interactive)")
+	minCtx := fs.Int("min-context", 0, "minimum required context length in tokens (0 = all lanes)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -215,7 +216,7 @@ func runBudget(args []string) error {
 		*model = fs.Arg(0)
 	}
 	if *model == "" {
-		return fmt.Errorf("usage: tarmac budget --model <id> [--priority agent|batch|interactive]")
+		return fmt.Errorf("usage: tarmac budget --model <id> [--priority agent|batch|interactive] [--min-context N]")
 	}
 	c, err := newCLIClient(*u, *kf)
 	if err != nil {
@@ -223,6 +224,9 @@ func runBudget(args []string) error {
 	}
 	var rep scheduler.BudgetReport
 	q := fmt.Sprintf("/v1/tarmac/budget?model=%s&priority=%s", url.QueryEscape(*model), url.QueryEscape(*prio))
+	if *minCtx > 0 {
+		q += fmt.Sprintf("&min_context=%d", *minCtx)
+	}
 	if err := c.doJSON(http.MethodGet, q, nil, &rep); err != nil {
 		return err
 	}

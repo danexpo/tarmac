@@ -20,6 +20,7 @@ type ResolvedModel struct {
 	PinRecipe        string
 	ContextOverride  int
 	PriorityOverride types.Priority
+	RoutingMode      types.RoutingMode
 	ExtraRecipes     []string
 	// QualityOrder is the model's implicit recipe preference order.
 	QualityOrder []string
@@ -73,6 +74,10 @@ func newResolved(id, alias string, m types.ModelSpec, al types.AliasSpec) Resolv
 	if al.ContextOverride > 0 {
 		env.Context = al.ContextOverride
 	}
+	rm := m.RoutingMode
+	if al.RoutingMode != types.RoutingModeUnset {
+		rm = al.RoutingMode
+	}
 	return ResolvedModel{
 		ModelID:          id,
 		Alias:            alias,
@@ -81,6 +86,7 @@ func newResolved(id, alias string, m types.ModelSpec, al types.AliasSpec) Resolv
 		PinRecipe:        al.PinRecipe,
 		ContextOverride:  al.ContextOverride,
 		PriorityOverride: al.PriorityOverride,
+		RoutingMode:      rm,
 		ExtraRecipes:     slices.Clone(al.ExtraRecipes),
 		QualityOrder:     slices.Clone(m.QualityOrder),
 	}

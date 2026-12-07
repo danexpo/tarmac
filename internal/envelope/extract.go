@@ -30,10 +30,11 @@ const MediaTokens = 1024
 
 // Request headers understood by Extract.
 const (
-	HeaderPriority  = "X-Tarmac-Priority"
-	HeaderSession   = "X-Tarmac-Session"
-	HeaderPin       = "X-Tarmac-Pin"
-	HeaderMaxWaitMs = "X-Tarmac-Max-Wait-Ms"
+	HeaderPriority    = "X-Tarmac-Priority"
+	HeaderSession     = "X-Tarmac-Session"
+	HeaderPin         = "X-Tarmac-Pin"
+	HeaderMaxWaitMs   = "X-Tarmac-Max-Wait-Ms"
+	HeaderRoutingMode = "X-Tarmac-Routing-Mode"
 )
 
 // maxWaitLimit bounds X-Tarmac-Max-Wait-Ms so the duration cannot overflow.
@@ -324,6 +325,13 @@ func applyHeaders(req *types.Request, h http.Header) error {
 			return err
 		}
 		req.PinNode, req.PinRecipe = node, recipe
+	}
+	if v := strings.TrimSpace(h.Get(HeaderRoutingMode)); v != "" {
+		rm, err := types.ParseRoutingMode(v)
+		if err != nil {
+			return invalid("%s: %v", HeaderRoutingMode, err)
+		}
+		req.RoutingMode = rm
 	}
 	if v := strings.TrimSpace(h.Get(HeaderMaxWaitMs)); v != "" {
 		ms, err := strconv.ParseInt(v, 10, 64)

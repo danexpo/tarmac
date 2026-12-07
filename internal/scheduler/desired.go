@@ -369,13 +369,15 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 		}
 
 		// Blend live telemetry rates without clobbering coordinator-owned InFlight counts.
-		// Use half alpha for coarse poll-window telemetry and seed from recipe priors.
+		// Telemetry DecodeTPS is aggregate across active slots; convert to per-slot before
+		// blending into Rates.DecodeTPS[bucket] (which Decide() uses as per-request speed).
 		alpha := e.policy.EWMAAlpha
 		if alpha <= 0 || alpha > 1 {
 			alpha = 0.3
 		}
 		teleAlpha := alpha * 0.5
-		bucket := types.ConcurrencyBucket(maxInt(1, inst.InFlight))
+		activeSlots := maxInt(1, maxInt(inst.InFlight, obs.SlotsBusy))
+		bucket := types.ConcurrencyBucket(activeSlots)
 		if inst.Rates.DecodeTPS == nil {
 			inst.Rates.DecodeTPS = make(map[int]float64)
 		}
@@ -384,10 +386,11 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 		}
 		var priorPrefill, priorDecode float64
 		if rec, ok := node.AvailableRecipes[inst.Recipe]; ok {
-			priorPrefill, priorDecode, _ = effectiveRates(rec, nil, bucket)
+			priorPrefill, priorDecode, _ = effectiveRates(rec, nil, activeSlots)
 		}
 		if obs.DecodeTPS > 1 {
-			blendRate(inst.Rates.DecodeTPS, bucket, priorDecode, obs.DecodeTPS, teleAlpha)
+			perSlotDecode := obs.DecodeTPS / float64(activeSlots)
+			blendRate(inst.Rates.DecodeTPS, bucket, priorDecode, perSlotDecode, teleAlpha)
 		}
 		if obs.PrefillTPS > 10 {
 			blendRate(inst.Rates.PrefillTPS, bucket, priorPrefill, obs.PrefillTPS, teleAlpha)
