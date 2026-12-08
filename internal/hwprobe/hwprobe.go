@@ -133,7 +133,7 @@ func ApplyForeignBusy(gpus []types.GPUState, managedPCI map[string]bool, thresho
 	return out
 }
 
-// FilterAvailableRecipes keeps the recipes whose required files all exist.
+// FilterAvailableRecipes keeps the recipes whose required files and working_dir exist.
 func FilterAvailableRecipes(recipes map[string]types.RecipeSpec) map[string]types.RecipeSpec {
 	out := make(map[string]types.RecipeSpec, len(recipes))
 	for name, r := range recipes {
@@ -142,6 +142,12 @@ func FilterAvailableRecipes(recipes map[string]types.RecipeSpec) map[string]type
 			if _, err := os.Stat(f); err != nil {
 				ok = false
 				break
+			}
+		}
+		if ok && r.Lifecycle.WorkingDir != "" {
+			info, err := os.Stat(r.Lifecycle.WorkingDir)
+			if err != nil || !info.IsDir() {
+				ok = false
 			}
 		}
 		if ok {

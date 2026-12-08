@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/danexpo/tarmac/internal/types"
@@ -101,6 +102,7 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 
 	var allEvals []evaluated
 	var eligible []evaluated
+	var startFailReasons []string
 	hasLeaseBlock := false
 	minLeaseWaitS := math.Inf(1)
 
@@ -205,6 +207,17 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 				ce.RejectReason = "instance quarantined"
 				allEvals = append(allEvals, evaluated{explain: ce})
 				continue
+			}
+
+			// Hard Filter 4: Recent cold-start failure cooldown
+			if warmInst == nil {
+				if sf, failedRecently := node.StartFailures[rName]; failedRecently && now.Before(sf.Until) {
+					detail := firstNonEmpty(sf.Error, "startup error")
+					ce.RejectReason = "start failed recently: " + detail
+					startFailReasons = append(startFailReasons, fmt.Sprintf("%s/%s: %s", node.ID, rName, detail))
+					allEvals = append(allEvals, evaluated{explain: ce})
+					continue
+				}
 			}
 
 			rank, hasRank := target.QualityRank[rName]
@@ -468,6 +481,17 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 				RequestID: req.ID,
 				Action:    types.ActionQueue,
 				Explain:   explain,
+			}
+		}
+		if len(startFailReasons) > 0 {
+			explain.Action = types.ActionReject
+			explain.Reason = "backend start failed: " + strings.Join(startFailReasons, "; ")
+			return types.Plan{
+				RequestID:    req.ID,
+				Action:       types.ActionReject,
+				RejectCode:   503,
+				RejectReason: explain.Reason,
+				Explain:      explain,
 			}
 		}
 		explain.Action = types.ActionReject

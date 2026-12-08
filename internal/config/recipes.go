@@ -181,9 +181,20 @@ func ValidateRecipe(r types.RecipeSpec) error {
 		if strings.TrimSpace(l.Unit) == "" {
 			return wrap("lifecycle.unit is required for driver %s", l.Driver)
 		}
+		if strings.TrimSpace(l.WorkingDir) != "" {
+			return wrap("lifecycle.working_dir is not supported for driver %s (set WorkingDirectory in the systemd unit instead)", l.Driver)
+		}
 	case DriverExternal:
+		if strings.TrimSpace(l.WorkingDir) != "" {
+			return wrap("lifecycle.working_dir is not supported for driver %s", l.Driver)
+		}
 	default:
 		return wrap("lifecycle.driver %q is invalid (want %s, %s, %s, or %s)", l.Driver, DriverSystemdScope, DriverSystemdUnit, DriverProcess, DriverExternal)
+	}
+	if l.Driver == DriverSystemdScope {
+		if err := validateSystemdScopeProps(l.SystemdProps); err != nil {
+			return wrap("%v", err)
+		}
 	}
 	if l.StartupRetries < 0 || l.HealthTimeoutS < 0 || l.StopTimeoutS < 0 || (l.TTLS != nil && *l.TTLS < 0) {
 		return wrap("lifecycle startup_retries, health_timeout_s, stop_timeout_s and ttl_s must be >= 0")
@@ -200,6 +211,63 @@ func ValidateRecipe(r types.RecipeSpec) error {
 	case ProtocolLLMAPI, ProtocolHTTPPassthrough:
 	default:
 		return wrap("protocol.adapter %q is invalid (want %s or %s)", r.Protocol.Adapter, ProtocolLLMAPI, ProtocolHTTPPassthrough)
+	}
+	return nil
+}
+
+// nonScopeSystemdProps maps service/exec-only systemd properties (lowercased)
+// that `systemd-run --scope -p ...` rejects at runtime, to an optional hint.
+var nonScopeSystemdProps = map[string]string{
+	"workingdirectory":       "use lifecycle.working_dir instead",
+	"execstart":              "use lifecycle.command instead",
+	"execstartpre":           "scope units do not support ExecStartPre",
+	"execstartpost":          "scope units do not support ExecStartPost",
+	"execstop":               "scope units do not support ExecStop",
+	"execstoppost":           "scope units do not support ExecStopPost",
+	"execreload":             "scope units do not support ExecReload",
+	"environment":            "use lifecycle.env instead",
+	"environmentfile":        "use lifecycle.env instead",
+	"passenvironment":        "use lifecycle.env instead",
+	"unsetenvironment":       "wrap command with /usr/bin/env -u instead",
+	"user":                   "scope units inherit the caller user",
+	"group":                  "scope units inherit the caller group",
+	"supplementarygroups":    "scope units do not support SupplementaryGroups",
+	"restart":                "use lifecycle.startup_retries instead",
+	"restartsec":             "scope units do not support RestartSec",
+	"type":                   "scope units do not support service Type",
+	"standardoutput":         "tarmac manages scope logs automatically",
+	"standarderror":          "tarmac manages scope logs automatically",
+	"standardinput":          "scope units do not support StandardInput",
+	"rootdirectory":          "scope units do not support RootDirectory",
+	"runtimedirectory":       "scope units do not support RuntimeDirectory",
+	"statedirectory":         "scope units do not support StateDirectory",
+	"cachedirectory":         "scope units do not support CacheDirectory",
+	"logsdirectory":          "scope units do not support LogsDirectory",
+	"configurationdirectory": "scope units do not support ConfigurationDirectory",
+	"umask":                  "scope units do not support UMask",
+	"limitnofile":            "scope units do not support LimitNOFILE",
+	"limitnproc":             "scope units do not support LimitNPROC",
+	"limitmemlock":           "scope units do not support LimitMEMLOCK",
+	"limitcore":              "scope units do not support LimitCORE",
+	"limitas":                "scope units do not support LimitAS",
+	"nice":                   "scope units do not support Nice",
+	"oomscoreadjust":         "scope units do not support OOMScoreAdjust",
+	"protectsystem":          "scope units do not support ProtectSystem",
+	"protecthome":            "scope units do not support ProtectHome",
+	"privatetmp":             "scope units do not support PrivateTmp",
+	"nonewprivileges":        "scope units do not support NoNewPrivileges",
+}
+
+func validateSystemdScopeProps(props []string) error {
+	for _, prop := range props {
+		key, _, hasEq := strings.Cut(prop, "=")
+		key = strings.TrimSpace(key)
+		if !hasEq || key == "" {
+			return fmt.Errorf("lifecycle.systemd_props entry %q must have Key=Value format", prop)
+		}
+		if hint, bad := nonScopeSystemdProps[strings.ToLower(key)]; bad {
+			return fmt.Errorf("lifecycle.systemd_props %q is not a valid systemd scope property (%s)", key, hint)
+		}
 	}
 	return nil
 }

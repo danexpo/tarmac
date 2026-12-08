@@ -250,3 +250,184 @@ func TestUnloadRefusesStartingAndStaleHeartbeatCannotRevive(t *testing.T) {
 		}
 	}
 }
+
+func TestColdStartFailureFailsFastAndClearsDesired(t *testing.T) {
+	now := time.Date(2026, 12, 8, 14, 0, 0, 0, time.UTC)
+	st := NewFleetState(now)
+	st.Models["deepseek-xs"] = types.ModelSpec{
+		ID:           "deepseek-xs",
+		Guaranteed:   types.Envelope{Context: 524288, Vision: true, Tools: true},
+		QualityOrder: []string{"deepseek-pc-xs"},
+	}
+	recipeV1 := types.RecipeSpec{
+		Name:  "deepseek-pc-xs",
+		Model: "deepseek-xs",
+		Capabilities: types.RecipeCapabilities{
+			Context: 524288, Vision: true, Tools: true, Slots: 1,
+		},
+		Requires: types.RecipeRequires{
+			Devices: []string{"0000:0c:00.0", "0000:0f:00.0"}, Backend: "rocm", MinFreeVRAMGB: 14, RAMGB: 64,
+		},
+		Priors: types.RecipePriors{ColdLoadS: 42, PrefillTPS: 720, DecodeTPS: 29},
+		Lifecycle: types.LifecycleSpec{
+			Driver:       "systemd-scope",
+			Command:      []string{"/usr/bin/python3", "server.py"},
+			SystemdProps: []string{"MemoryMax=115G", "WorkingDirectory=/bad"},
+		},
+	}
+	eng := NewEngine(st, DefaultPolicy())
+
+	// Initial heartbeat registers node & recipe.
+	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID: "node-rocm",
+		Host:   types.HostState{RAMTotalGB: 128, RAMAvailGB: 100, RAMHeadroomGB: 8},
+		GPUs: []types.GPUState{
+			{PCIAddr: "0000:0c:00.0", BackendIndex: 0, Backend: "rocm", VRAMTotalGB: 16},
+			{PCIAddr: "0000:0f:00.0", BackendIndex: 1, Backend: "rocm", VRAMTotalGB: 16},
+		},
+		AvailableRecipes: map[string]types.RecipeSpec{"deepseek-pc-xs": recipeV1},
+	})
+
+	// Submit a request -> ActionStartAndRoute and queued waiter.
+	plan := eng.Submit(types.Request{
+		ID:              "req-xs-1",
+		Arrival:         now,
+		RequestedModel:  "deepseek-xs",
+		Priority:        types.PriorityAgent,
+		EstPromptTokens: 2048,
+	})
+	if plan.Action != types.ActionStartAndRoute {
+		t.Fatalf("expected ActionStartAndRoute, got %s (%s)", plan.Action, plan.RejectReason)
+	}
+	dsBefore := eng.DesiredState("node-rocm")
+	if len(dsBefore.Instances) != 1 || dsBefore.Instances[0].Recipe != "deepseek-pc-xs" {
+		t.Fatalf("expected deepseek-pc-xs in desired state, got %+v", dsBefore.Instances)
+	}
+
+	waitDone := make(chan types.Plan, 1)
+	go func() {
+		p, err := eng.Wait(context.Background(), "req-xs-1")
+		if err == nil {
+			waitDone <- p
+		}
+	}()
+
+	// Agent reports InstanceFailed with root error.
+	errMsg := "lifecycle: tarmac-inst-deepseek-pc-xs.scope attempt 2/2: exit 1 (Unknown assignment: WorkingDirectory=/bad)"
+	dsAfter := eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID: "node-rocm",
+		Host:   types.HostState{RAMTotalGB: 128, RAMAvailGB: 100, RAMHeadroomGB: 8},
+		GPUs: []types.GPUState{
+			{PCIAddr: "0000:0c:00.0", BackendIndex: 0, Backend: "rocm", VRAMTotalGB: 16},
+			{PCIAddr: "0000:0f:00.0", BackendIndex: 1, Backend: "rocm", VRAMTotalGB: 16},
+		},
+		AvailableRecipes: map[string]types.RecipeSpec{"deepseek-pc-xs": recipeV1},
+		ObservedInstances: []types.ObservedInstance{
+			{
+				InstanceID: "inst_deepseek-pc-xs",
+				Recipe:     "deepseek-pc-xs",
+				Model:      "deepseek-xs",
+				Status:     types.InstanceFailed,
+				LastError:  errMsg,
+			},
+		},
+	})
+
+	// 1. DesiredState must drop the failed instance so unrelated bumps never retry it.
+	if len(dsAfter.Instances) != 0 {
+		t.Fatalf("expected failed instance removed from DesiredState, got %+v", dsAfter.Instances)
+	}
+
+	// 2. Queued waiter must wake immediately with ActionReject (503) and the root error.
+	select {
+	case woken := <-waitDone:
+		if woken.Action != types.ActionReject || woken.RejectCode != 503 {
+			t.Fatalf("expected 503 ActionReject, got action=%s code=%d reason=%q", woken.Action, woken.RejectCode, woken.RejectReason)
+		}
+		if !strings.Contains(woken.RejectReason, "Unknown assignment: WorkingDirectory=/bad") {
+			t.Fatalf("expected root error in RejectReason, got %q", woken.RejectReason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued waiter hung after cold-start failure")
+	}
+
+	// 3. StatusSnapshot surfaces both instance LastError and node StartFailures.
+	snap := eng.StatusSnapshot()
+	if len(snap.Nodes) != 1 || len(snap.Nodes[0].StartFailures) != 1 || !strings.Contains(snap.Nodes[0].StartFailures[0].Error, "Unknown assignment") {
+		t.Fatalf("expected StartFailures in StatusSnapshot, got %+v", snap.Nodes)
+	}
+
+	// 4. Fixing the recipe and heartbeating clears cooldown immediately.
+	recipeV2 := recipeV1
+	recipeV2.Lifecycle.WorkingDir = "/srv/maya"
+	recipeV2.Lifecycle.SystemdProps = []string{"MemoryMax=115G"}
+	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID: "node-rocm",
+		Host:   types.HostState{RAMTotalGB: 128, RAMAvailGB: 100, RAMHeadroomGB: 8},
+		GPUs: []types.GPUState{
+			{PCIAddr: "0000:0c:00.0", BackendIndex: 0, Backend: "rocm", VRAMTotalGB: 16},
+			{PCIAddr: "0000:0f:00.0", BackendIndex: 1, Backend: "rocm", VRAMTotalGB: 16},
+		},
+		AvailableRecipes: map[string]types.RecipeSpec{"deepseek-pc-xs": recipeV2},
+	})
+	plan2 := eng.Submit(types.Request{
+		ID:              "req-xs-2",
+		Arrival:         now.Add(time.Second),
+		RequestedModel:  "deepseek-xs",
+		Priority:        types.PriorityAgent,
+		EstPromptTokens: 2048,
+	})
+	if plan2.Action != types.ActionStartAndRoute {
+		t.Fatalf("expected immediate retry after recipe fix, got %s (%s)", plan2.Action, plan2.RejectReason)
+	}
+}
+
+func TestColdStartFailureFailsOverToHealthyNode(t *testing.T) {
+	now := time.Date(2026, 12, 8, 14, 5, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	eng := NewEngine(st, DefaultPolicy())
+
+	// Seed node-rocm and node-cuda with heartbeats (neither warm yet).
+	st.Nodes["node-cuda"].Instances = map[string]*types.InstanceState{}
+	st.Nodes["node-rocm"].Instances = map[string]*types.InstanceState{}
+
+	// Submit request -> starts whichever cold node scores best first.
+	plan := eng.Submit(types.Request{
+		ID:              "req-fo-1",
+		Arrival:         now,
+		RequestedModel:  "qwen4",
+		Priority:        types.PriorityAgent,
+		EstPromptTokens: 2048,
+	})
+	if plan.Action != types.ActionStartAndRoute {
+		t.Fatalf("expected ActionStartAndRoute, got %s (%s)", plan.Action, plan.RejectReason)
+	}
+	firstNode := plan.TargetNodeID
+	firstRecipe := plan.TargetRecipe
+	otherNode := "node-cuda"
+	if firstNode == "node-cuda" {
+		otherNode = "node-rocm"
+	}
+
+	// First node reports startup failure -> drainQueueLocked must automatically fail over to the other node!
+	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID:           firstNode,
+		Host:             st.Nodes[firstNode].Host,
+		GPUs:             st.Nodes[firstNode].GPUs,
+		AvailableRecipes: st.Nodes[firstNode].AvailableRecipes,
+		ObservedInstances: []types.ObservedInstance{
+			{
+				InstanceID: "inst_" + firstRecipe,
+				Recipe:     firstRecipe,
+				Model:      "qwen4",
+				Status:     types.InstanceFailed,
+				LastError:  "init failed",
+			},
+		},
+	})
+
+	otherDesired := eng.DesiredState(otherNode)
+	if len(otherDesired.Instances) != 1 {
+		t.Fatalf("expected automatic failover start on %s, got %+v", otherNode, otherDesired.Instances)
+	}
+}

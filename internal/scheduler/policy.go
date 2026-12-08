@@ -38,6 +38,10 @@ type Policy struct {
 	// ThroughputColdAmortize divides cold-start load time by this factor for multi-turn
 	// agent/batch sessions in throughput mode when warm nodes already carry load.
 	ThroughputColdAmortize float64
+	// StartFailureCooldownS is how long a (node, recipe) that just failed to cold-start
+	// is skipped by the scheduler so queued requests fail over or fail fast instead of
+	// looping on immediate retries. Cleared early if the recipe changes or starts cleanly.
+	StartFailureCooldownS float64
 }
 
 // DefaultPolicy returns sensible v1 defaults aligned with DESIGN.md v0.2.
@@ -56,6 +60,7 @@ func DefaultPolicy() Policy {
 		EWMAAlpha:              0.30,
 		RoutingMode:            types.RoutingModeBalanced,
 		ThroughputColdAmortize: 3.0,
+		StartFailureCooldownS:  15.0,
 		DefaultOutputTokens: map[types.Priority]int{
 			types.PriorityInteractive: 400,
 			types.PriorityAgent:       700,

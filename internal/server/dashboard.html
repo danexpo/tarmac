@@ -1193,14 +1193,15 @@
       for (let b = 1; b <= 4; b++) meterHTML += `<span class="util-bar ${b <= litBars ? 'on ' + archCls : ''}"></span>`;
       meterHTML += '</span>';
 
-      const instHTML = (llmInsts.length || starting.length) ? `
+      const startFails = (n.start_failures || []).filter(sf => !llmInsts.some(i => i.recipe === sf.recipe && i.last_error));
+      const instHTML = (llmInsts.length || starting.length || startFails.length) ? `
         <div class="inst-list">
           ${llmInsts.map(inst => {
             const total = Math.max(1, inst.slots_total || 1);
             const used = Math.min(total, inst.in_flight || 0);
             let pips = '';
             for (let k = 0; k < total; k++) pips += `<span class="pip ${k < used ? 'used ' + archCls : ''}"></span>`;
-            const st = inst.quarantined ? ' <span class="badge b-rose">quarantined</span>' : '';
+            const st = (inst.status === 'failed' ? ' <span class="badge b-rose" title="' + esc(inst.last_error || 'failed') + '">failed</span>' : '') + (inst.quarantined ? ' <span class="badge b-rose">quarantined</span>' : '');
             let act = '';
             if (adminKey) {
               const k = 'unload:' + n.id + '/' + inst.id;
@@ -1208,6 +1209,7 @@
               const busy = (inst.in_flight || 0) > 0;
               act = `<button type="button" class="btn-sm btn-danger inst-act ${armedNow ? 'armed' : ''}" data-act="unload" data-node="${esc(n.id)}" data-inst="${esc(inst.id)}" data-recipe="${esc(inst.recipe)}" title="${busy ? 'Busy: wait for in-flight turns to finish' : 'Unload ' + esc(inst.recipe)}"${busy || pending.has(k) ? ' disabled' : ''}>${armedNow ? 'Confirm' : 'Unload'}</button>`;
             }
+            const errRow = inst.last_error ? `<div class="muted mono" style="font-size:11px;color:var(--rose);margin-top:2px;word-break:break-word">${esc(inst.last_error)}</div>` : '';
             return `
               <div class="inst-row">
                 <span class="mono inst-recipe">${esc(inst.recipe)}${st}</span>
@@ -1215,10 +1217,11 @@
                   <span class="pips">${pips}</span>${inst.in_flight}/${inst.slots_total}
                   <span class="muted"> · ${(inst.decode_tps || 0).toFixed(0)} tok/s</span>${act}
                 </span>
-              </div>
+              </div>${errRow}
             `;
           }).join('')}
           ${starting.map(r => `<div class="inst-row"><span class="mono inst-recipe">${esc(r)}</span><span class="badge b-amber">starting…</span></div>`).join('')}
+          ${startFails.map(sf => `<div class="inst-row"><span class="mono inst-recipe">${esc(sf.recipe)} <span class="badge b-rose">start failed</span></span></div><div class="muted mono" style="font-size:11px;color:var(--rose);margin-top:2px;word-break:break-word">${esc(sf.error || 'startup failed')}</div>`).join('')}
         </div>
       ` : `<div class="muted" style="font-size:12px">Idle (loads on demand)</div>`;
 

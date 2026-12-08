@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"time"
 
@@ -265,6 +266,14 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 		node.Host = hb.Host
 		node.GPUs = append([]types.GPUState(nil), hb.GPUs...)
 		if hb.AvailableRecipes != nil {
+			// Clear any recorded start failure if the recipe definition changed or was removed.
+			for rName := range node.StartFailures {
+				nextRec, stillExists := hb.AvailableRecipes[rName]
+				prevRec, hadPrev := node.AvailableRecipes[rName]
+				if !stillExists || !hadPrev || !reflect.DeepEqual(prevRec, nextRec) {
+					delete(node.StartFailures, rName)
+				}
+			}
 			node.AvailableRecipes = hb.AvailableRecipes
 		}
 	}
@@ -278,6 +287,12 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 
 	seenInst := make(map[string]bool, len(hb.ObservedInstances))
 	anyBecameReady := false
+	anyFailed := false
+	failCooldownS := e.policy.StartFailureCooldownS
+	if failCooldownS <= 0 {
+		failCooldownS = 15.0
+	}
+	failCooldown := time.Duration(failCooldownS * float64(time.Second))
 
 	for _, obs := range hb.ObservedInstances {
 		seenInst[obs.InstanceID] = true
@@ -324,12 +339,15 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 				LastUsed:                 now.Add(-time.Duration(obs.IdleMS) * time.Millisecond),
 				SlotsTotal:               slots,
 				InteractiveReservedSlots: recipe.Capabilities.InteractiveReservedSlots,
+				LastError:                obs.LastError,
 			}
 			if hasD {
 				inst.SpeculativeUnused = di.Speculative
 			}
 			node.Instances[obs.InstanceID] = inst
 			if obsStatus == types.InstanceReady {
+				inst.LastError = ""
+				delete(node.StartFailures, obs.Recipe)
 				anyBecameReady = true
 			}
 		} else {
@@ -337,6 +355,12 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 			// Preserve coordinator-set InstanceDraining while in-flight turns finish or stop propagates.
 			if inst.Status != types.InstanceDraining || obsStatus == types.InstanceFailed {
 				inst.Status = obsStatus
+			}
+			if obsStatus == types.InstanceReady {
+				inst.LastError = ""
+				delete(node.StartFailures, obs.Recipe)
+			} else if obs.LastError != "" {
+				inst.LastError = obs.LastError
 			}
 			if obs.Port > 0 {
 				inst.Port = obs.Port
@@ -366,6 +390,24 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 					delete(node.PendingReservations, resID)
 				}
 			}
+		}
+
+		// When a coordinator-desired start fails on the agent, remove it from desired state
+		// so unrelated desired-state mutations never re-trigger broken starts, record a brief
+		// cooldown with the root error, and wake queued waiters so they fail over or fail fast.
+		if obs.Status == types.InstanceFailed && hasD {
+			delete(nd.instances, obs.InstanceID)
+			e.bumpDesiredLocked(hb.NodeID)
+			if node.StartFailures == nil {
+				node.StartFailures = make(map[string]types.StartFailure)
+			}
+			node.StartFailures[obs.Recipe] = types.StartFailure{
+				Recipe:   obs.Recipe,
+				Error:    obs.LastError,
+				FailedAt: now,
+				Until:    now.Add(failCooldown),
+			}
+			anyFailed = true
 		}
 
 		// Blend live telemetry rates without clobbering coordinator-owned InFlight counts.
@@ -440,7 +482,7 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 		}
 	}
 
-	if anyBecameReady {
+	if anyBecameReady || anyFailed {
 		e.drainQueueLocked()
 	}
 

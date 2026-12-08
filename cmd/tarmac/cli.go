@@ -153,6 +153,22 @@ func runStatus(args []string) error {
 			}
 			_ = tw.Flush()
 		}
+		shownErr := make(map[string]bool)
+		for _, inst := range n.Instances {
+			if inst.LastError != "" {
+				fmt.Printf("  ERROR %s: %s\n", inst.Recipe, inst.LastError)
+				shownErr[inst.Recipe] = true
+			}
+		}
+		for _, sf := range n.StartFailures {
+			if !shownErr[sf.Recipe] {
+				msg := sf.Error
+				if msg == "" {
+					msg = "startup failed"
+				}
+				fmt.Printf("  START-FAIL %s: %s\n", sf.Recipe, msg)
+			}
+		}
 		for _, l := range n.Leases {
 			fmt.Printf("  LEASE %s (%s) owner=%s gpus=%v\n", l.ID, l.Purpose, l.Owner, l.AllocatedGPUs)
 		}

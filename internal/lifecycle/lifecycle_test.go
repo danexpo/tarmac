@@ -701,3 +701,71 @@ func TestReAdoptAfterAgentRestart(t *testing.T) {
 		t.Errorf("stop adopted: %v", err)
 	}
 }
+
+func TestStartScopeWorkingDirFlag(t *testing.T) {
+	hs := newHealthServer(t)
+	hs.ready.Store(true)
+	f := NewFakeSystemd()
+	m := fastManager(f)
+
+	r := qwenRecipe()
+	r.Lifecycle.WorkingDir = "/srv/engines/maya"
+	_, err := m.Start(context.Background(), StartSpec{
+		InstanceID: "inst-wd",
+		Recipe:     r,
+		Port:       hs.port(t),
+		GPUs:       []string{"0000:0c:00.0"},
+		GPUIndices: []int{0},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	runs := f.CallsMatching("systemd-run")
+	if len(runs) != 1 {
+		t.Fatalf("expected 1 systemd-run call, got %d", len(runs))
+	}
+	wantFlag := "--working-directory=/srv/engines/maya"
+	if !slices.Contains(runs[0].Args, wantFlag) {
+		t.Fatalf("systemd-run args %v missing %q", runs[0].Args, wantFlag)
+	}
+	wdIdx := slices.Index(runs[0].Args, wantFlag)
+	sepIdx := slices.Index(runs[0].Args, "--")
+	if wdIdx < 0 || sepIdx < 0 || wdIdx > sepIdx {
+		t.Fatalf("expected %q before '--' in %v", wantFlag, runs[0].Args)
+	}
+}
+
+func TestExecRunnerLogTailIncludedOnStartupFailure(t *testing.T) {
+	logDir := t.TempDir()
+	runner := ExecRunner{LogDir: logDir}
+	m := NewManager(runner)
+	m.RetryDelay = 10 * time.Millisecond
+	m.PollInterval = 10 * time.Millisecond
+
+	r := types.RecipeSpec{
+		Name:  "broken-proc",
+		Model: "test",
+		Lifecycle: types.LifecycleSpec{
+			Driver:         DriverProcess,
+			Command:        []string{"/bin/sh", "-c", "echo 'Unknown assignment: WorkingDirectory=/bad' >&2; exit 1"},
+			WorkingDir:     t.TempDir(),
+			StartupRetries: 0,
+			HealthURL:      "http://127.0.0.1:1/health",
+			HealthTimeoutS: 5,
+		},
+	}
+	_, err := m.Start(context.Background(), StartSpec{
+		InstanceID: "inst-broken",
+		Recipe:     r,
+		Port:       18199,
+	})
+	if err == nil {
+		t.Fatal("expected Start to fail")
+	}
+	if !errors.Is(err, ErrEngineDied) {
+		t.Fatalf("expected ErrEngineDied, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "Unknown assignment: WorkingDirectory=/bad") {
+		t.Fatalf("expected log snippet in error, got: %v", err)
+	}
+}

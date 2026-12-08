@@ -549,6 +549,11 @@ func TestParseRecipeErrors(t *testing.T) {
 		{"zero context model", repl("  context: 32768", "  context: 0"), "capabilities.context must be > 0"},
 		{"reserved >= slots", repl("interactive_reserved_slots: 1", "interactive_reserved_slots: 2"), "must be below slots"},
 		{"unknown key", repl("  vision: false", "  vision: false\n  visoin: true"), "visoin"},
+		{"working directory in systemd_props", repl(`systemd_props: ["MemoryMax=12G"]`, `systemd_props: ["MemoryMax=12G", "WorkingDirectory=/srv/engine"]`), "use lifecycle.working_dir instead"},
+		{"restart in systemd_props", repl(`systemd_props: ["MemoryMax=12G"]`, `systemd_props: ["Restart=always"]`), "not a valid systemd scope property"},
+		{"malformed systemd_props", repl(`systemd_props: ["MemoryMax=12G"]`, `systemd_props: ["MemoryMax"]`), "Key=Value"},
+		{"working_dir on external", repl("driver: systemd-scope", "driver: external\n  working_dir: /srv/engine"), "lifecycle.working_dir is not supported"},
+		{"working_dir on systemd-unit", repl("driver: systemd-scope", "driver: systemd-unit\n  unit: foo.service\n  working_dir: /srv/engine"), "lifecycle.working_dir is not supported"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

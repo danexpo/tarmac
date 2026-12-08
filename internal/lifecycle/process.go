@@ -79,6 +79,9 @@ func (m *Manager) startProcess(ctx context.Context, h Handle, r types.RecipeSpec
 	name := ProcessLogName(r.Name)
 	env := engineEnv(r, gpuIndices)
 	env[LogNameEnv] = name
+	if r.Lifecycle.WorkingDir != "" {
+		env[WorkingDirEnv] = r.Lifecycle.WorkingDir
+	}
 	ops := m.procs()
 	attempts := 1 + max(r.Lifecycle.StartupRetries, 0)
 
@@ -91,6 +94,7 @@ func (m *Manager) startProcess(ctx context.Context, h Handle, r types.RecipeSpec
 			case <-time.After(m.retryDelay()):
 			}
 		}
+		logOff := m.logOffset(name)
 		pid, wait, err := m.Runner.StartBackground(cmd[0], cmd[1:], env)
 		if err != nil {
 			return Handle{}, fmt.Errorf("lifecycle: start %s: %w", name, err)
@@ -113,7 +117,11 @@ func (m *Manager) startProcess(ctx context.Context, h Handle, r types.RecipeSpec
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.stopTimeout()+forceKillWait+time.Second)
 		_ = m.stopProcessGroup(stopCtx, pid, sig)
 		cancel()
-		lastErr = fmt.Errorf("lifecycle: %s (pid %d) attempt %d/%d: %w", name, pid, attempt, attempts, err)
+		if snippet := m.logTail(name, logOff); snippet != "" {
+			lastErr = fmt.Errorf("lifecycle: %s (pid %d) attempt %d/%d: %w (%s)", name, pid, attempt, attempts, err, snippet)
+		} else {
+			lastErr = fmt.Errorf("lifecycle: %s (pid %d) attempt %d/%d: %w", name, pid, attempt, attempts, err)
+		}
 		if !errors.Is(err, ErrEngineDied) {
 			return Handle{}, lastErr
 		}

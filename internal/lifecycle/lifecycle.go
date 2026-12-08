@@ -205,6 +205,7 @@ func ExpandRecipe(r types.RecipeSpec, port int, gpuIndices []int) types.RecipeSp
 	out := r
 	lc := &out.Lifecycle
 	lc.Command = expandAll(r.Lifecycle.Command)
+	lc.WorkingDir = rep.Replace(r.Lifecycle.WorkingDir)
 	lc.SystemdProps = expandAll(r.Lifecycle.SystemdProps)
 	if r.Lifecycle.Env != nil {
 		lc.Env = make(map[string]string, len(r.Lifecycle.Env))
@@ -327,6 +328,25 @@ type exitResult struct {
 	err  error
 }
 
+type logTailer interface {
+	LogOffset(logName string) int64
+	LogTail(logName string, offset int64, maxBytes int) string
+}
+
+func (m *Manager) logOffset(logName string) int64 {
+	if lt, ok := m.Runner.(logTailer); ok {
+		return lt.LogOffset(logName)
+	}
+	return 0
+}
+
+func (m *Manager) logTail(logName string, offset int64) string {
+	if lt, ok := m.Runner.(logTailer); ok {
+		return lt.LogTail(logName, offset, 4096)
+	}
+	return ""
+}
+
 func (m *Manager) startScope(ctx context.Context, h Handle, r types.RecipeSpec, gpuIndices []int, client *http.Client, timeout time.Duration) (Handle, error) {
 	if len(r.Lifecycle.Command) == 0 {
 		return Handle{}, fmt.Errorf("lifecycle: recipe %s: systemd-scope needs a command", r.Name)
@@ -336,7 +356,7 @@ func (m *Manager) startScope(ctx context.Context, h Handle, r types.RecipeSpec, 
 		return Handle{}, fmt.Errorf("%w: %s", ErrUnitActive, h.UnitName)
 	}
 	env := engineEnv(r, gpuIndices)
-	args := m.scopeArgs(h.UnitName, r.Lifecycle.SystemdProps, r.Lifecycle.Command)
+	args := m.scopeArgs(h.UnitName, r.Lifecycle.WorkingDir, r.Lifecycle.SystemdProps, r.Lifecycle.Command)
 	attempts := 1 + max(r.Lifecycle.StartupRetries, 0)
 
 	var lastErr error
@@ -348,6 +368,7 @@ func (m *Manager) startScope(ctx context.Context, h Handle, r types.RecipeSpec, 
 			case <-time.After(m.retryDelay()):
 			}
 		}
+		logOff := m.logOffset(h.UnitName)
 		pid, wait, err := m.Runner.StartBackground(m.systemdRun(), args, env)
 		if err != nil {
 			return Handle{}, fmt.Errorf("lifecycle: systemd-run %s: %w", h.UnitName, err)
@@ -367,7 +388,11 @@ func (m *Manager) startScope(ctx context.Context, h Handle, r types.RecipeSpec, 
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		_ = m.stopUnit(stopCtx, h.UnitName, false)
 		cancel()
-		lastErr = fmt.Errorf("lifecycle: %s attempt %d/%d: %w", h.UnitName, attempt, attempts, err)
+		if snippet := m.logTail(h.UnitName, logOff); snippet != "" {
+			lastErr = fmt.Errorf("lifecycle: %s attempt %d/%d: %w (%s)", h.UnitName, attempt, attempts, err, snippet)
+		} else {
+			lastErr = fmt.Errorf("lifecycle: %s attempt %d/%d: %w", h.UnitName, attempt, attempts, err)
+		}
 		if !errors.Is(err, ErrEngineDied) {
 			return Handle{}, lastErr
 		}
@@ -375,8 +400,11 @@ func (m *Manager) startScope(ctx context.Context, h Handle, r types.RecipeSpec, 
 	return Handle{}, lastErr
 }
 
-func (m *Manager) scopeArgs(unit string, props, cmd []string) []string {
+func (m *Manager) scopeArgs(unit, workingDir string, props, cmd []string) []string {
 	args := []string{"--user", "--scope", "--quiet", "--collect", "--unit=" + unit}
+	if workingDir != "" {
+		args = append(args, "--working-directory="+workingDir)
+	}
 	for _, p := range props {
 		args = append(args, "-p", p)
 	}
@@ -567,7 +595,7 @@ func (m *Manager) RunLeaseScope(ctx context.Context, leaseID string, props []str
 	if m.unitActive(ctx, unit, false) {
 		return unit, -1, fmt.Errorf("%w: %s", ErrUnitActive, unit)
 	}
-	_, wait, err := m.Runner.StartBackground(m.systemdRun(), m.scopeArgs(unit, props, cmd), env)
+	_, wait, err := m.Runner.StartBackground(m.systemdRun(), m.scopeArgs(unit, "", props, cmd), env)
 	if err != nil {
 		return unit, -1, fmt.Errorf("lifecycle: systemd-run %s: %w", unit, err)
 	}

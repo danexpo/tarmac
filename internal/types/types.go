@@ -223,6 +223,7 @@ type RecipePriors struct {
 type LifecycleSpec struct {
 	Driver         string            `yaml:"driver" json:"driver"` // systemd-scope | systemd-unit | process | external
 	Command        []string          `yaml:"command,omitempty" json:"command,omitempty"`
+	WorkingDir     string            `yaml:"working_dir,omitempty" json:"working_dir,omitempty"`
 	Unit           string            `yaml:"unit,omitempty" json:"unit,omitempty"`
 	Env            map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
 	SystemdProps   []string          `yaml:"systemd_props,omitempty" json:"systemd_props,omitempty"`
@@ -358,6 +359,16 @@ type InstanceState struct {
 	SpeculativeUnused        bool                `json:"speculative_unused"`
 	ConsecutiveFailures      int                 `json:"consecutive_failures"`
 	QuarantinedUntil         time.Time           `json:"quarantined_until,omitempty"`
+	LastError                string              `json:"last_error,omitempty"`
+}
+
+// StartFailure records a recent recipe startup error so the scheduler can fail fast
+// and avoid immediate retry storms while surfacing the root cause to operators.
+type StartFailure struct {
+	Recipe   string    `json:"recipe"`
+	Error    string    `json:"error,omitempty"`
+	FailedAt time.Time `json:"failed_at"`
+	Until    time.Time `json:"until"`
 }
 
 // LeaseState tracks an active, non-preemptible GPU/RAM lease on a node.
@@ -399,6 +410,7 @@ type NodeState struct {
 	Instances           map[string]*InstanceState `json:"instances"`
 	Leases              map[string]*LeaseState    `json:"leases"`
 	PendingReservations map[string]*Reservation   `json:"pending_reservations,omitempty"`
+	StartFailures       map[string]StartFailure   `json:"start_failures,omitempty"`
 }
 
 // Request is the sanitized metadata envelope extracted from an inbound API request.

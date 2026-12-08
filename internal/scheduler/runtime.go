@@ -28,6 +28,7 @@ type NodeStatusSummary struct {
 	Instances     []InstanceStatusSummary `json:"instances,omitempty"`
 	Leases        []types.LeaseState      `json:"leases,omitempty"`
 	PendingStarts []string                `json:"pending_starts,omitempty"`
+	StartFailures []types.StartFailure    `json:"start_failures,omitempty"`
 	Recipes       []string                `json:"available_recipes,omitempty"`
 }
 
@@ -46,6 +47,7 @@ type InstanceStatusSummary struct {
 	PrefillTPS     float64              `json:"prefill_tps"`
 	CachedSessions int                  `json:"cached_sessions"`
 	Quarantined    bool                 `json:"quarantined,omitempty"`
+	LastError      string               `json:"last_error,omitempty"`
 }
 
 // Wait blocks until a queued request is dispatched (ActionRoute or ActionReject) or ctx is cancelled.
@@ -516,6 +518,7 @@ func (e *Engine) statusSnapshotLocked() StatusSnapshot {
 				PrefillTPS:     round2(prefill),
 				CachedSessions: len(inst.SessionLRU),
 				Quarantined:    quarantined,
+				LastError:      inst.LastError,
 			})
 		}
 
@@ -533,6 +536,14 @@ func (e *Engine) statusSnapshotLocked() StatusSnapshot {
 		}
 		sort.Strings(pendingStarts)
 
+		var startFailures []types.StartFailure
+		for _, sf := range n.StartFailures {
+			if e.state.Now.Sub(sf.FailedAt) <= 5*time.Minute {
+				startFailures = append(startFailures, sf)
+			}
+		}
+		sort.Slice(startFailures, func(i, j int) bool { return startFailures[i].Recipe < startFailures[j].Recipe })
+
 		nodes = append(nodes, NodeStatusSummary{
 			ID:            n.ID,
 			Health:        n.Health,
@@ -542,6 +553,7 @@ func (e *Engine) statusSnapshotLocked() StatusSnapshot {
 			Instances:     insts,
 			Leases:        leases,
 			PendingStarts: pendingStarts,
+			StartFailures: startFailures,
 			Recipes:       recNames,
 		})
 	}
