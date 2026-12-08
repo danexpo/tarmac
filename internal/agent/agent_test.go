@@ -178,3 +178,173 @@ protocol: { adapter: llm-api, upstream: "%s" }
 		t.Fatalf("unexpected headers: node=%q recipe=%q", resp.Header.Get("X-Tarmac-Node"), resp.Header.Get("X-Tarmac-Recipe"))
 	}
 }
+
+func TestReAdoptHealsLegacyExternalHandle(t *testing.T) {
+	mockEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/metrics":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"slots_total":4,"slots_busy":0,"decode_tps":300,"prefill_tps":6000}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"ext_ok","choices":[{"message":{"content":"healed-external-ok"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockEngine.Close()
+
+	tmp := t.TempDir()
+	recipesDir := filepath.Join(tmp, "recipes")
+	if err := os.MkdirAll(recipesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	recipeYAML := fmt.Sprintf(`
+recipe: ext-qwen
+model: qwen
+capabilities: { context: 131072, vision: true, tools: true, slots: 4 }
+requires: { devices: ["0000:01:00.0"], backend: cuda, min_free_vram_gb: 24, ram_gb: 16 }
+priors: { cold_load_s: 10, prefill_tps: 5000, decode_tps: 250 }
+lifecycle:
+  driver: external
+  health_url: "%s/health"
+telemetry:
+  adapter: json-metrics
+  url: "%s/metrics"
+protocol:
+  adapter: llm-api
+  upstream: "%s"
+`, mockEngine.URL, mockEngine.URL, mockEngine.URL)
+	if err := os.WriteFile(filepath.Join(recipesDir, "ext-qwen.yaml"), []byte(recipeYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Persist a legacy external handle with a stale port and empty URLs (the exact upgrade failure mode).
+	statePath := filepath.Join(tmp, "agent-state.json")
+	store := lifecycle.NewStateStore(statePath)
+	st := lifecycle.EmptyState()
+	st.Instances["inst_ext-qwen"] = lifecycle.Handle{
+		InstanceID: "inst_ext-qwen",
+		Recipe:     "ext-qwen",
+		Driver:     lifecycle.DriverExternal,
+		Port:       18101,
+		GPUs:       []string{"0000:01:00.0"},
+		StartedAt:  time.Now().Add(-time.Hour),
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+
+	secret := []byte("test-cluster-secret")
+	ag, err := New(Config{
+		NodeID:        "node-cuda",
+		ClusterSecret: secret,
+		RecipesDir:    recipesDir,
+		StatePath:     statePath,
+		Manager:       lifecycle.NewManager(lifecycle.NewFakeSystemd()),
+		Logger:        log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	if err := ag.ReAdopt(context.Background()); err != nil {
+		t.Fatalf("ReAdopt: %v", err)
+	}
+
+	// Verify on-disk state was healed.
+	reloaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load: %v", err)
+	}
+	got := reloaded.Instances["inst_ext-qwen"]
+	if got.Port != 0 || got.UpstreamURL != mockEngine.URL || got.HealthURL != mockEngine.URL+"/health" || got.TelemetryURL != mockEngine.URL+"/metrics" {
+		t.Fatalf("expected healed external handle on disk, got %+v", got)
+	}
+
+	// Verify /proxy serves 200 instead of 503.
+	req := httptest.NewRequest(http.MethodPost, "/proxy/inst_ext-qwen/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set(HeaderClusterSecret, string(secret))
+	rec := httptest.NewRecorder()
+	ag.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "healed-external-ok") {
+		t.Fatalf("expected 200 healed-external-ok through proxy, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestProbeExternalRecipesRefreshesUpdatedUpstream(t *testing.T) {
+	mockEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/v1/chat/completions":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockEngine.Close()
+
+	tmp := t.TempDir()
+	recipesDir := filepath.Join(tmp, "recipes")
+	if err := os.MkdirAll(recipesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	recipeYAML := fmt.Sprintf(`
+recipe: ext-svc
+model: qwen
+capabilities: { context: 65536, slots: 2 }
+requires: { devices: ["0000:01:00.0"], backend: cuda, min_free_vram_gb: 8, ram_gb: 4 }
+priors: { cold_load_s: 1, prefill_tps: 1000, decode_tps: 100 }
+lifecycle:
+  driver: external
+  health_url: "%s/health"
+telemetry: { adapter: proxy-only }
+protocol: { adapter: llm-api, upstream: "%s" }
+`, mockEngine.URL, mockEngine.URL)
+	if err := os.WriteFile(filepath.Join(recipesDir, "ext-svc.yaml"), []byte(recipeYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	statePath := filepath.Join(tmp, "agent-state.json")
+	secret := []byte("test-cluster-secret")
+	ag, err := New(Config{
+		NodeID:        "node-cuda",
+		ClusterSecret: secret,
+		RecipesDir:    recipesDir,
+		StatePath:     statePath,
+		Manager:       lifecycle.NewManager(lifecycle.NewFakeSystemd()),
+		Logger:        log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+
+	// Simulate an already-present instance with a stale upstream URL.
+	ag.mu.Lock()
+	ag.instances["inst_ext-svc"] = &managedInstance{
+		handle: lifecycle.Handle{
+			InstanceID:  "inst_ext-svc",
+			Recipe:      "ext-svc",
+			Driver:      lifecycle.DriverExternal,
+			UpstreamURL: "http://127.0.0.1:19999",
+		},
+		recipe: ag.recipes["ext-svc"],
+		status: types.InstanceReady,
+	}
+	ag.mu.Unlock()
+
+	ag.probeExternalRecipes(context.Background())
+
+	req := httptest.NewRequest(http.MethodPost, "/proxy/inst_ext-svc/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set(HeaderClusterSecret, string(secret))
+	rec := httptest.NewRecorder()
+	ag.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after probeExternalRecipes refresh, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

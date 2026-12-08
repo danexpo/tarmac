@@ -153,6 +153,64 @@ func (a *Agent) loadRecipes() error {
 	return nil
 }
 
+// reconcileHandleFromRecipe refreshes URL/GPU metadata on a persisted handle
+// against the current recipe so legacy state files (missing upstream_url,
+// health_url, or telemetry_url) and updated external recipes heal on startup.
+func reconcileHandleFromRecipe(h lifecycle.Handle, rec types.RecipeSpec) (lifecycle.Handle, bool) {
+	changed := false
+	if h.Driver == lifecycle.DriverExternal {
+		if h.Port != 0 {
+			h.Port = 0
+			changed = true
+		}
+		if h.UpstreamURL != rec.Protocol.Upstream {
+			h.UpstreamURL = rec.Protocol.Upstream
+			changed = true
+		}
+		if h.HealthURL != rec.Lifecycle.HealthURL {
+			h.HealthURL = rec.Lifecycle.HealthURL
+			changed = true
+		}
+		if h.TelemetryURL != rec.Telemetry.URL {
+			h.TelemetryURL = rec.Telemetry.URL
+			changed = true
+		}
+		if !stringSliceEqual(h.GPUs, rec.Requires.Devices) {
+			h.GPUs = append([]string(nil), rec.Requires.Devices...)
+			changed = true
+		}
+		return h, changed
+	}
+	if h.Port > 0 && (h.UpstreamURL == "" || h.HealthURL == "" || h.TelemetryURL == "") {
+		expanded := lifecycle.ExpandRecipe(rec, h.Port, nil)
+		if h.UpstreamURL == "" && expanded.Protocol.Upstream != "" {
+			h.UpstreamURL = expanded.Protocol.Upstream
+			changed = true
+		}
+		if h.HealthURL == "" && expanded.Lifecycle.HealthURL != "" {
+			h.HealthURL = expanded.Lifecycle.HealthURL
+			changed = true
+		}
+		if h.TelemetryURL == "" && expanded.Telemetry.URL != "" {
+			h.TelemetryURL = expanded.Telemetry.URL
+			changed = true
+		}
+	}
+	return h, changed
+}
+
+func stringSliceEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // ReAdopt recovers any running engine scopes and local leases persisted before an agent restart.
 func (a *Agent) ReAdopt(ctx context.Context) error {
 	if a.stateStore == nil {
@@ -163,14 +221,21 @@ func (a *Agent) ReAdopt(ctx context.Context) error {
 		return err
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	stateDirty := false
+	healed := make(map[string]lifecycle.Handle, len(st.Instances))
 	for id, h := range st.Instances {
 		rec, exists := a.recipes[h.Recipe]
 		if !exists || rec.Lifecycle.Driver != h.Driver {
+			stateDirty = true
 			continue // drop stale handles when a recipe is removed or migrated (e.g. external -> systemd-scope)
 		}
+		reconciled, changed := reconcileHandleFromRecipe(h, rec)
+		if changed {
+			stateDirty = true
+		}
+		healed[id] = reconciled
 		a.instances[id] = &managedInstance{
-			handle: h,
+			handle: reconciled,
 			recipe: rec,
 			status: types.InstanceReady,
 		}
@@ -186,8 +251,19 @@ func (a *Agent) ReAdopt(ctx context.Context) error {
 			UnitName: l.UnitName,
 		}
 	}
-	if len(st.Instances) > 0 || len(st.Leases) > 0 {
-		a.logger.Printf("re-adopted %d running instance(s) and %d lease(s)", len(st.Instances), len(st.Leases))
+	adoptedCount := len(healed)
+	leaseCount := len(st.Leases)
+	a.mu.Unlock()
+
+	if stateDirty {
+		if err := a.stateStore.Update(func(s *lifecycle.PersistedState) {
+			s.Instances = healed
+		}); err != nil {
+			a.logger.Printf("re-adopt state heal warning: %v", err)
+		}
+	}
+	if adoptedCount > 0 || leaseCount > 0 {
+		a.logger.Printf("re-adopted %d running instance(s) and %d lease(s)", adoptedCount, leaseCount)
 	}
 	return nil
 }
@@ -237,6 +313,13 @@ func (a *Agent) handleDataProxy(w http.ResponseWriter, r *http.Request) {
 	var upstreamStr, upstreamKeyFile string
 	if ok && mi.status == types.InstanceReady {
 		upstreamStr = mi.handle.UpstreamURL
+		if upstreamStr == "" {
+			if mi.handle.Driver == lifecycle.DriverExternal {
+				upstreamStr = mi.recipe.Protocol.Upstream
+			} else if mi.handle.Port > 0 {
+				upstreamStr = lifecycle.ExpandRecipe(mi.recipe, mi.handle.Port, nil).Protocol.Upstream
+			}
+		}
 		upstreamKeyFile = mi.recipe.Protocol.UpstreamKeyFile
 	}
 	a.mu.Unlock()
@@ -333,30 +416,44 @@ func (a *Agent) probeExternalRecipes(ctx context.Context) {
 
 		a.mu.Lock()
 		existing, ok := a.instances[instID]
+		var persistHandle *lifecycle.Handle
 		if alive {
 			if !ok {
+				h := lifecycle.Handle{
+					InstanceID:   instID,
+					Recipe:       r.Name,
+					Driver:       lifecycle.DriverExternal,
+					GPUs:         append([]string(nil), r.Requires.Devices...),
+					StartedAt:    time.Now(),
+					UpstreamURL:  r.Protocol.Upstream,
+					HealthURL:    r.Lifecycle.HealthURL,
+					TelemetryURL: r.Telemetry.URL,
+				}
 				a.instances[instID] = &managedInstance{
-					handle: lifecycle.Handle{
-						InstanceID:   instID,
-						Recipe:       r.Name,
-						Driver:       lifecycle.DriverExternal,
-						GPUs:         append([]string(nil), r.Requires.Devices...),
-						StartedAt:    time.Now(),
-						UpstreamURL:  r.Protocol.Upstream,
-						HealthURL:    r.Lifecycle.HealthURL,
-						TelemetryURL: r.Telemetry.URL,
-					},
+					handle: h,
 					recipe: r,
 					status: types.InstanceReady,
 				}
 			} else if existing.handle.Driver == lifecycle.DriverExternal {
+				existing.recipe = r
 				existing.status = types.InstanceReady
 				existing.lastErr = ""
+				if reconciled, changed := reconcileHandleFromRecipe(existing.handle, r); changed {
+					existing.handle = reconciled
+					hCopy := reconciled
+					persistHandle = &hCopy
+				}
 			}
 		} else if ok && existing.handle.Driver == lifecycle.DriverExternal {
 			delete(a.instances, instID)
 		}
 		a.mu.Unlock()
+
+		if persistHandle != nil && a.stateStore != nil {
+			_ = a.stateStore.Update(func(s *lifecycle.PersistedState) {
+				s.Instances[instID] = *persistHandle
+			})
+		}
 	}
 }
 
