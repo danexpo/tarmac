@@ -440,9 +440,11 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 	}
 
 	// Remove instances that are no longer observed by the agent AND have 0 in-flight turns.
+	anyRemoved := false
 	for id, inst := range node.Instances {
 		if !seenInst[id] && inst.InFlight == 0 {
 			delete(node.Instances, id)
+			anyRemoved = true
 		}
 	}
 
@@ -482,7 +484,7 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 		}
 	}
 
-	if anyBecameReady || anyFailed {
+	if anyBecameReady || anyFailed || anyRemoved {
 		e.drainQueueLocked()
 	}
 

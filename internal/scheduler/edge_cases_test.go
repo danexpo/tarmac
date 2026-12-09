@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -136,5 +137,81 @@ func TestExplainRingAndConcurrencyBucketedEWMA(t *testing.T) {
 	}
 	if len(inst.SessionLRU) != 1 || inst.SessionLRU[0].CachedTokens != 6000 {
 		t.Fatalf("Expected session LRU updated with 6000 cached tokens, got %+v", inst.SessionLRU)
+	}
+}
+
+func TestOfflineExternalCapableRecipeReturns503Not422(t *testing.T) {
+	now := time.Date(2026, 12, 8, 21, 10, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	// Mark V100 262K recipe external and not running (simulating V100 box offline for testing).
+	v100Rec := st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"]
+	v100Rec.Lifecycle.Driver = "external"
+	st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"] = v100Rec
+
+	// 160K prompt exceeds PC 131K (grey zone 150.7K) but fits V100 262K -> transient 503, not permanent 422.
+	p503 := Decide(st, types.Request{
+		ID: "req_160k", Arrival: now, RequestedModel: "qwen4", Priority: types.PriorityInteractive,
+		EstPromptTokens: 160000,
+	}, DefaultPolicy())
+	if p503.Action != types.ActionReject || p503.RejectCode != 503 {
+		t.Fatalf("Expected retryable 503 when capable external recipe is offline, got %s code=%d (%s)", p503.Action, p503.RejectCode, p503.RejectReason)
+	}
+	if !strings.Contains(p503.RejectReason, "external recipe is not running") {
+		t.Fatalf("Expected clear offline reason, got %q", p503.RejectReason)
+	}
+
+	// 600K prompt exceeds EVERY recipe on every node -> still permanent 422 with candidate details.
+	p422 := Decide(st, types.Request{
+		ID: "req_600k", Arrival: now, RequestedModel: "qwen4", Priority: types.PriorityInteractive,
+		EstPromptTokens: 600000,
+	}, DefaultPolicy())
+	if p422.Action != types.ActionReject || p422.RejectCode != 422 {
+		t.Fatalf("Expected 422 for impossible prompt length, got %s code=%d (%s)", p422.Action, p422.RejectCode, p422.RejectReason)
+	}
+	if !strings.Contains(p422.RejectReason, "exceeds recipe context") {
+		t.Fatalf("Expected context detail in 422 reason, got %q", p422.RejectReason)
+	}
+}
+
+func TestBusyGPUTemporaryBlockQueuesInsteadOf422(t *testing.T) {
+	now := time.Date(2026, 12, 8, 21, 15, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	delete(st.Nodes, "node-cuda")
+
+	// Expand PC Q4 to 262K and mark PC FNFL (32K) warm and actively serving 1 in-flight request.
+	q4Rec := st.Nodes["node-rocm"].AvailableRecipes["qwen4-pc-q4"]
+	q4Rec.Capabilities.Context = 262144
+	q4Rec.Capabilities.MaxPoolContext = 262144
+	st.Nodes["node-rocm"].AvailableRecipes["qwen4-pc-q4"] = q4Rec
+
+	st.Nodes["node-rocm"].Instances["inst_pc_fnfl"] = &types.InstanceState{
+		ID: "inst_pc_fnfl", NodeID: "node-rocm", Recipe: "qwen4-pc-fnfl", Model: "qwen4",
+		Status: types.InstanceReady, AllocatedGPUs: []string{"0000:0f:00.0", "0000:0c:00.0"},
+		SlotsTotal: 2, InFlight: 0, LastUsed: now,
+	}
+	eng := NewEngine(st, DefaultPolicy())
+
+	// Put 1 active request onto qwen4-pc-fnfl so both GPUs are temporarily busy.
+	pActive := eng.Submit(types.Request{
+		ID: "req_short", Arrival: now, RequestedModel: "qwen4", Priority: types.PriorityAgent,
+		EstPromptTokens: 4000,
+	})
+	if pActive.Action != types.ActionRoute || pActive.TargetRecipe != "qwen4-pc-fnfl" {
+		t.Fatalf("Expected short request on warm qwen4-pc-fnfl, got %s/%s", pActive.Action, pActive.TargetRecipe)
+	}
+
+	// Long 160K request arrives needing qwen4-pc-q4 on the same GPUs -> MUST queue (not 422)!
+	pLong := eng.Submit(types.Request{
+		ID: "req_long", Arrival: now.Add(time.Second), RequestedModel: "qwen4", Priority: types.PriorityInteractive,
+		EstPromptTokens: 160000,
+	})
+	if pLong.Action != types.ActionQueue {
+		t.Fatalf("Expected ActionQueue when GPUs are busy with another recipe, got %s code=%d (%s)", pLong.Action, pLong.RejectCode, pLong.RejectReason)
+	}
+
+	// Once req_short completes, drainQueueLocked must immediately cold-start qwen4-pc-q4 (evicting idle qwen4-pc-fnfl).
+	woken := eng.Complete("req_short", CompletionObs{ActualPromptTokens: 4000, ActualOutputTokens: 100})
+	if len(woken) != 1 || woken[0].Action != types.ActionStartAndRoute || woken[0].TargetRecipe != "qwen4-pc-q4" {
+		t.Fatalf("Expected queued long request to trigger qwen4-pc-q4 start after short turn completes, got %+v", woken)
 	}
 }

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/danexpo/tarmac/internal/types"
@@ -259,11 +260,14 @@ func evictCostForInstance(node *types.NodeState, inst *types.InstanceState, now 
 }
 
 type placementResult struct {
-	OK           bool
-	Reason       string
-	AssignedGPUs []string
-	EvictVictims []string
-	EvictCostS   float64
+	OK               bool
+	Reason           string
+	AssignedGPUs     []string
+	EvictVictims     []string
+	EvictCostS       float64
+	BusyBlocked      bool
+	BusyWaitS        float64
+	TransientBlocked bool
 }
 
 // findColdPlacement checks whether recipe can fit on node using free + idle-evictable whole cards and RAM.
@@ -283,11 +287,20 @@ func findColdPlacement(node *types.NodeState, recipe types.RecipeSpec, now time.
 		}
 	}
 	// Pending reservations lock their target cards and victims.
+	busyWaitByGPU := make(map[string]float64)
 	pendingRAM := 0.0
 	for _, r := range node.PendingReservations {
 		pendingRAM += r.RAMGB
+		rem := 10.0
+		if rec, ok := node.AvailableRecipes[r.Recipe]; ok {
+			_, _, coldS := effectiveRates(rec, nil, 1)
+			rem = math.Max(2.0, coldS-math.Max(0, now.Sub(r.CreatedAt).Seconds()))
+		}
 		for _, pci := range r.GPUs {
 			lockedGPUs[pci] = "reserved:" + r.Recipe
+			if rem > busyWaitByGPU[pci] {
+				busyWaitByGPU[pci] = rem
+			}
 		}
 	}
 	// Running instances: in-flight, starting, or draining lock their GPUs; idle ready instances are evictable.
@@ -296,8 +309,28 @@ func findColdPlacement(node *types.NodeState, recipe types.RecipeSpec, now time.
 			continue
 		}
 		if inst.InFlight > 0 || inst.Status == types.InstanceStarting || inst.Status == types.InstanceDraining {
+			rem := 5.0
+			if inst.Status == types.InstanceStarting {
+				if rec, ok := node.AvailableRecipes[inst.Recipe]; ok {
+					_, _, coldS := effectiveRates(rec, nil, 1)
+					rem = math.Max(2.0, coldS-math.Max(0, now.Sub(inst.LoadedAt).Seconds()))
+				}
+			} else if len(inst.InFlightTurns) > 0 {
+				var maxRem float64
+				for _, turn := range inst.InFlightTurns {
+					el := math.Max(0, now.Sub(turn.StartedAt).Seconds())
+					tRem := math.Max(2.0, turn.EstTotalS-el)
+					if tRem > maxRem {
+						maxRem = tRem
+					}
+				}
+				rem = maxRem
+			}
 			for _, pci := range inst.AllocatedGPUs {
 				lockedGPUs[pci] = "busy:" + inst.Recipe
+				if rem > busyWaitByGPU[pci] {
+					busyWaitByGPU[pci] = rem
+				}
 			}
 			continue
 		}
@@ -329,7 +362,14 @@ func findColdPlacement(node *types.NodeState, recipe types.RecipeSpec, now time.
 				return placementResult{OK: false, Reason: "missing required device " + pci}
 			}
 			if reason, locked := lockedGPUs[pci]; locked {
-				return placementResult{OK: false, Reason: "device " + pci + " locked (" + reason + ")"}
+				res := placementResult{OK: false, Reason: "device " + pci + " locked (" + reason + ")"}
+				if strings.HasPrefix(reason, "busy:") || strings.HasPrefix(reason, "reserved:") {
+					res.BusyBlocked = true
+					res.BusyWaitS = busyWaitByGPU[pci]
+				} else if reason == "foreign_busy" {
+					res.TransientBlocked = true
+				}
+				return res
 			}
 			if req.Backend != "" && g.Backend != req.Backend {
 				return placementResult{OK: false, Reason: "device " + pci + " backend mismatch"}
@@ -343,7 +383,7 @@ func findColdPlacement(node *types.NodeState, recipe types.RecipeSpec, now time.
 			} else {
 				// Free card: check actual live free VRAM as pre-start safety gate.
 				if g.FreeVRAMGB() < req.MinFreeVRAMGB {
-					return placementResult{OK: false, Reason: "device " + pci + " below min_free_vram_gb"}
+					return placementResult{OK: false, Reason: "device " + pci + " below min_free_vram_gb", TransientBlocked: true}
 				}
 			}
 			assigned = append(assigned, pci)
@@ -387,7 +427,34 @@ func findColdPlacement(node *types.NodeState, recipe types.RecipeSpec, now time.
 			}
 		}
 		if len(choices) < req.GPUCount {
-			return placementResult{OK: false, Reason: "insufficient free/evictable GPUs"}
+			busyCount := 0
+			transientCount := 0
+			minBusyWait := math.Inf(1)
+			for _, g := range node.GPUs {
+				if req.Backend != "" && g.Backend != req.Backend {
+					continue
+				}
+				if reason, locked := lockedGPUs[g.PCIAddr]; locked {
+					if strings.HasPrefix(reason, "busy:") || strings.HasPrefix(reason, "reserved:") {
+						busyCount++
+						if w := busyWaitByGPU[g.PCIAddr]; w < minBusyWait {
+							minBusyWait = w
+						}
+					} else if reason == "foreign_busy" {
+						transientCount++
+					}
+				}
+			}
+			res := placementResult{OK: false, Reason: "insufficient free/evictable GPUs"}
+			if len(choices)+busyCount >= req.GPUCount {
+				res.BusyBlocked = true
+				if !math.IsInf(minBusyWait, 1) {
+					res.BusyWaitS = minBusyWait
+				}
+			} else if len(choices)+busyCount+transientCount >= req.GPUCount {
+				res.TransientBlocked = true
+			}
+			return res
 		}
 		sort.Slice(choices, func(i, j int) bool {
 			// Free cards (victim == nil) always beat occupied cards; then lower evict cost; then stable PCI order.

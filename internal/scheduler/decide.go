@@ -103,8 +103,11 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 	var allEvals []evaluated
 	var eligible []evaluated
 	var startFailReasons []string
+	var transientReasons []string
 	hasLeaseBlock := false
 	minLeaseWaitS := math.Inf(1)
+	hasBusyBlock := false
+	minBusyWaitS := math.Inf(1)
 
 	// Deterministic node iteration order.
 	nodeIDs := make([]string, 0, len(st.Nodes))
@@ -169,14 +172,7 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 				Recipe: rName,
 			}
 
-			// Hard Filter 1: Node health
-			if node.Health != types.NodeHealthy {
-				ce.RejectReason = "node " + string(node.Health)
-				allEvals = append(allEvals, evaluated{explain: ce})
-				continue
-			}
-
-			// Hard Filter 2: Context grey-zone check & vision check
+			// Hard Filter 1: Context grey-zone check & vision check (static request compatibility)
 			greyFactor := pol.ContextGreyZoneFactor
 			if greyFactor <= 0 {
 				greyFactor = 1.15
@@ -188,6 +184,14 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 			}
 			if req.HasImage && !recipe.Capabilities.Vision {
 				ce.RejectReason = "recipe lacks vision"
+				allEvals = append(allEvals, evaluated{explain: ce})
+				continue
+			}
+
+			// Hard Filter 2: Node health (transient availability)
+			if node.Health != types.NodeHealthy {
+				ce.RejectReason = "node " + string(node.Health)
+				transientReasons = append(transientReasons, fmt.Sprintf("%s/%s: %s", node.ID, rName, ce.RejectReason))
 				allEvals = append(allEvals, evaluated{explain: ce})
 				continue
 			}
@@ -205,6 +209,7 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 			if warmInst != nil && !warmInst.QuarantinedUntil.IsZero() && now.Before(warmInst.QuarantinedUntil) {
 				ce.InstanceID = warmInst.ID
 				ce.RejectReason = "instance quarantined"
+				transientReasons = append(transientReasons, fmt.Sprintf("%s/%s: %s", node.ID, rName, ce.RejectReason))
 				allEvals = append(allEvals, evaluated{explain: ce})
 				continue
 			}
@@ -345,6 +350,7 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 			// External recipes are managed outside Tarmac and cannot be cold-started.
 			if recipe.Lifecycle.Driver == "external" {
 				ce.RejectReason = "external recipe is not running"
+				transientReasons = append(transientReasons, fmt.Sprintf("%s/%s: %s", node.ID, rName, ce.RejectReason))
 				allEvals = append(allEvals, evaluated{explain: ce})
 				continue
 			}
@@ -418,6 +424,16 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 							}
 						}
 					}
+					if placement.BusyBlocked {
+						hasBusyBlock = true
+						_, _, coldS := effectiveRates(recipe, nil, 1)
+						waitEst := placement.BusyWaitS + coldS
+						if waitEst < minBusyWaitS {
+							minBusyWaitS = waitEst
+						}
+					} else if placement.TransientBlocked {
+						transientReasons = append(transientReasons, fmt.Sprintf("%s/%s: %s", node.ID, rName, placement.Reason))
+					}
 					allEvals = append(allEvals, evaluated{explain: ce})
 					continue
 				}
@@ -483,6 +499,26 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 				Explain:   explain,
 			}
 		}
+		if hasBusyBlock {
+			if req.MaxWait > 0 && !math.IsInf(minBusyWaitS, 1) && minBusyWaitS > req.MaxWait.Seconds() {
+				explain.Action = types.ActionReject
+				explain.Reason = fmt.Sprintf("all viable GPUs busy with another recipe (est wait %.0fs > max_wait %.0fs)", minBusyWaitS, req.MaxWait.Seconds())
+				return types.Plan{
+					RequestID:    req.ID,
+					Action:       types.ActionReject,
+					RejectCode:   503,
+					RejectReason: explain.Reason,
+					Explain:      explain,
+				}
+			}
+			explain.Action = types.ActionQueue
+			explain.Reason = "all viable GPUs temporarily busy with another model/recipe; queued"
+			return types.Plan{
+				RequestID: req.ID,
+				Action:    types.ActionQueue,
+				Explain:   explain,
+			}
+		}
 		if len(startFailReasons) > 0 {
 			explain.Action = types.ActionReject
 			explain.Reason = "backend start failed: " + strings.Join(startFailReasons, "; ")
@@ -494,8 +530,33 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 				Explain:      explain,
 			}
 		}
+		if len(transientReasons) > 0 {
+			explain.Action = types.ActionReject
+			explain.Reason = "no backend currently available: " + strings.Join(transientReasons, "; ")
+			return types.Plan{
+				RequestID:    req.ID,
+				Action:       types.ActionReject,
+				RejectCode:   503,
+				RejectReason: explain.Reason,
+				Explain:      explain,
+			}
+		}
 		explain.Action = types.ActionReject
 		explain.Reason = "no eligible node/recipe satisfies hard constraints"
+		if len(allEvals) > 0 {
+			var notes []string
+			for _, ev := range allEvals {
+				if ev.explain.RejectReason != "" {
+					notes = append(notes, fmt.Sprintf("%s/%s: %s", ev.explain.NodeID, ev.explain.Recipe, ev.explain.RejectReason))
+				}
+				if len(notes) >= 3 {
+					break
+				}
+			}
+			if len(notes) > 0 {
+				explain.Reason += " (" + strings.Join(notes, "; ") + ")"
+			}
+		}
 		return types.Plan{
 			RequestID:    req.ID,
 			Action:       types.ActionReject,
