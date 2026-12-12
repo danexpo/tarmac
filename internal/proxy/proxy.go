@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	defaultMaxBodyBytes   = 64 << 20 // 64 MiB (accommodates multi-image vision payloads)
+	defaultMaxBodyBytes   = 256 << 20 // 256 MiB (accommodates multi-image vision payloads)
 	defaultQuarantineTime = 30 * time.Second
 	// maxFallbackModels bounds how many fallback models one request may cascade through.
 	maxFallbackModels = 8
