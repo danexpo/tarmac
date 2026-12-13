@@ -645,7 +645,7 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 // handleStats emits aggregate, zero-PII fleet metrics compatible with monitor.py / Omarchy bar.
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	snap := s.Engine.StatusSnapshot()
-	totalTPS := 0.0
+	totalTPS := snap.TotalDecodeTPS
 	totalReadTPS := 0.0
 	totalPowerW := 0.0
 	hasPower := false
@@ -661,7 +661,6 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, inst := range n.Instances {
 			if inst.InFlight > 0 {
-				totalTPS += inst.DecodeTPS
 				totalReadTPS += inst.PrefillTPS
 				activeModel = inst.Model
 			}

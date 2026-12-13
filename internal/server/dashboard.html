@@ -941,6 +941,21 @@
     return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
+  // ---- Throughput helpers -----------------------------------------------------
+  function instAggDecodeTPS(i) {
+    const inflight = i.in_flight || 0;
+    if (inflight <= 0) return 0;
+    if (i.aggregate_decode_tps > 0) return i.aggregate_decode_tps;
+    return (i.decode_tps || 0) * inflight;
+  }
+  function nodeAggDecodeTPS(n) {
+    if (n.total_decode_tps > 0) return n.total_decode_tps;
+    return (n.instances || []).reduce((a, i) => a + instAggDecodeTPS(i), 0);
+  }
+  function nodeActiveSlots(n) {
+    return (n.instances || []).reduce((a, i) => a + Math.max(0, i.in_flight || 0), 0);
+  }
+
   // ---- Sparklines -------------------------------------------------------------
   function pushRing(arr, v) {
     arr.push(Number.isFinite(v) ? v : 0);
@@ -961,7 +976,7 @@
       const util = gpus.length ? gpus.reduce((a, g) => a + (g.util_pct || 0), 0) / gpus.length : 0;
       const vAll = gpus.reduce((a, g) => a + (g.vram_total_gb || 0), 0);
       const vUsed = gpus.reduce((a, g) => a + (g.vram_used_gb || 0), 0);
-      const tps = (n.instances || []).reduce((a, i) => a + ((i.in_flight || 0) > 0 ? (i.decode_tps || 0) : 0), 0);
+      const tps = nodeAggDecodeTPS(n);
       pushRing(h.util, util);
       pushRing(h.tps, tps);
       pushRing(h.vram, vAll > 0 ? (100 * vUsed) / vAll : 0);
@@ -992,10 +1007,12 @@
     const peak = h.tps.length ? Math.max(...h.tps) : 0;
     const tpsMax = Math.max(10, peak) * 1.15;
     const last = arr => (arr.length ? arr[arr.length - 1] : 0);
+    const curTps = h.tps.length ? last(h.tps) : nodeAggDecodeTPS(n);
+    const activeSlots = nodeActiveSlots(n);
     const gid = 'spkFill' + idx;
     const hasGPU = (n.gpus || []).length > 0;
     return `
-      <div class="spark" title="Last ${h.tps.length} of ${SPARK_N} samples · decode tok/s (filled, peak ${peak.toFixed(0)}) · GPU util % (line) · VRAM % (dotted)">
+      <div class="spark" title="Last ${h.tps.length} of ${SPARK_N} samples · node aggregate decode tok/s (filled, peak ${peak.toFixed(0)}) · GPU util % (line) · VRAM % (dotted)">
         <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
           <defs>
             <linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
@@ -1010,7 +1027,7 @@
           ${hasGPU && h.util.length ? `<path d="${sparkPath(h.util, 100, W, H, false)}" fill="none" stroke="#EDE7DA" stroke-opacity="0.5" stroke-width="1" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` : ''}
         </svg>
         <div class="spark-legend">
-          <span><span class="spark-key" style="background:${col}"></span><b>${last(h.tps).toFixed(0)}</b> tok/s</span>
+          <span><span class="spark-key" style="background:${col}"></span><b>${curTps.toFixed(0)}</b> tok/s${activeSlots > 1 ? ' total' : ''}</span>
           ${hasGPU ? `<span><span class="spark-key" style="background:#EDE7DA;opacity:0.5"></span><b>${Math.round(last(h.util))}%</b> util</span>` : ''}
           ${hasGPU ? `<span><span class="spark-key dotted"></span><b>${Math.round(last(h.vram))}%</b> vram</span>` : ''}
         </div>
@@ -1209,13 +1226,22 @@
               const busy = (inst.in_flight || 0) > 0;
               act = `<button type="button" class="btn-sm btn-danger inst-act ${armedNow ? 'armed' : ''}" data-act="unload" data-node="${esc(n.id)}" data-inst="${esc(inst.id)}" data-recipe="${esc(inst.recipe)}" title="${busy ? 'Busy: wait for in-flight turns to finish' : 'Unload ' + esc(inst.recipe)}"${busy || pending.has(k) ? ' disabled' : ''}>${armedNow ? 'Confirm' : 'Unload'}</button>`;
             }
+            const perSlot = inst.decode_tps || 0;
+            const aggTps = instAggDecodeTPS(inst);
+            const multiSlot = (inst.in_flight || 0) > 1 && (aggTps > 0 || perSlot > 0);
+            const tpsLabel = multiSlot
+              ? `${aggTps.toFixed(0)} tok/s (${perSlot.toFixed(0)}/slot)`
+              : `${perSlot.toFixed(0)} tok/s`;
+            const tpsTitle = multiSlot
+              ? ` title="Aggregate ${aggTps.toFixed(1)} tok/s across ${inst.in_flight} active slots (${perSlot.toFixed(1)} tok/s per slot)"`
+              : '';
             const errRow = inst.last_error ? `<div class="muted mono" style="font-size:11px;color:var(--rose);margin-top:2px;word-break:break-word">${esc(inst.last_error)}</div>` : '';
             return `
               <div class="inst-row">
                 <span class="mono inst-recipe">${esc(inst.recipe)}${st}</span>
                 <span class="mono">
                   <span class="pips">${pips}</span>${inst.in_flight}/${inst.slots_total}
-                  <span class="muted"> · ${(inst.decode_tps || 0).toFixed(0)} tok/s</span>${act}
+                  <span class="muted"${tpsTitle}> · ${tpsLabel}</span>${act}
                 </span>
               </div>${errRow}
             `;
@@ -1288,6 +1314,9 @@
           const h = n.host || {};
           const ramUsed = Math.max(0, (h.ram_total_gb || 0) - (h.ram_avail_gb || 0));
           const ramPct = h.ram_total_gb > 0 ? (ramUsed / h.ram_total_gb) * 100 : 0;
+          const nodeDec = nodeAggDecodeTPS(n);
+          const nodeSlots = nodeActiveSlots(n);
+          const nodeDecStr = nodeDec > 0 ? `${nodeDec.toFixed(0)} tok/s${nodeSlots > 1 ? ' total' : ''} · ` : '';
           const warm = new Set((n.instances || []).map(i => i.recipe));
           const gLines = (n.gpus || []).map(g => {
             const vp = g.vram_total_gb > 0 ? (g.vram_used_gb / g.vram_total_gb) * 100 : 0;
@@ -1299,7 +1328,7 @@
             <div style="border:1px solid var(--border);border-radius:6px;padding:10px 12px;background:var(--surface-2)">
               <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:6px">
                 <strong class="mono" style="color:var(--cream)">${esc(n.id)}</strong>
-                <span class="mono muted" style="font-size:11.5px">RAM ${(h.ram_avail_gb || 0).toFixed(1)}/${(h.ram_total_gb || 0).toFixed(1)} GB avail (${ramPct.toFixed(0)}% used) · load ${(h.load_1m || 0).toFixed(2)}</span>
+                <span class="mono muted" style="font-size:11.5px">${nodeDecStr}RAM ${(h.ram_avail_gb || 0).toFixed(1)}/${(h.ram_total_gb || 0).toFixed(1)} GB avail (${ramPct.toFixed(0)}% used) · load ${(h.load_1m || 0).toFixed(2)}</span>
               </div>
               ${gLines}
               <div style="margin-top:8px">${recipes}</div>

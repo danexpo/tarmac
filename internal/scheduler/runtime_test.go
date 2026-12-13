@@ -106,3 +106,118 @@ func TestRecordFailureQuarantineAndSyncExternal(t *testing.T) {
 		t.Fatalf("expected failover to node-rocm while ext_v100 quarantined, got %s (%s)", p.TargetNodeID, p.Explain.Reason)
 	}
 }
+
+func TestStatusSnapshotAggregateDecodeTPS(t *testing.T) {
+	now := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	st.Nodes["node-cuda"].Instances["inst_v100"] = &types.InstanceState{
+		ID:            "inst_v100",
+		NodeID:        "node-cuda",
+		Recipe:        "qwen4-v100-fnfl",
+		Model:         "qwen4",
+		Status:        types.InstanceReady,
+		AllocatedGPUs: []string{"0000:01:00.0", "0000:02:00.0"},
+		SlotsTotal:    4,
+		InFlight:      0,
+		Rates: types.RateEWMA{
+			DecodeTPS: map[int]float64{
+				1: 280.0,
+				2: 180.0,
+				3: 100.0,
+			},
+			PrefillTPS: map[int]float64{1: 6000.0, 3: 3000.0},
+		},
+	}
+	eng := NewEngine(st, DefaultPolicy())
+
+	// 1) Idle: per-slot DecodeTPS reports solo rate; aggregate/node/fleet totals stay 0.
+	snap := eng.StatusSnapshot()
+	if snap.TotalDecodeTPS != 0 {
+		t.Fatalf("idle fleet TotalDecodeTPS = %v, want 0", snap.TotalDecodeTPS)
+	}
+	var cudaNode *NodeStatusSummary
+	for i := range snap.Nodes {
+		if snap.Nodes[i].ID == "node-cuda" {
+			cudaNode = &snap.Nodes[i]
+			break
+		}
+	}
+	if cudaNode == nil || len(cudaNode.Instances) != 1 {
+		t.Fatalf("expected node-cuda with 1 instance, got %+v", snap.Nodes)
+	}
+	if cudaNode.TotalDecodeTPS != 0 {
+		t.Fatalf("idle node TotalDecodeTPS = %v, want 0", cudaNode.TotalDecodeTPS)
+	}
+	if cudaNode.Instances[0].DecodeTPS != 280.0 || cudaNode.Instances[0].AggregateDecodeTPS != 0 {
+		t.Fatalf("idle instance decode=%v agg=%v, want 280 / 0", cudaNode.Instances[0].DecodeTPS, cudaNode.Instances[0].AggregateDecodeTPS)
+	}
+
+	// 2) Single active slot: per-slot == aggregate == node total.
+	st.Nodes["node-cuda"].Instances["inst_v100"].InFlight = 1
+	snap = eng.StatusSnapshot()
+	if snap.TotalDecodeTPS != 280.0 {
+		t.Fatalf("1-slot fleet TotalDecodeTPS = %v, want 280", snap.TotalDecodeTPS)
+	}
+	if snap.Nodes[0].TotalDecodeTPS != 280.0 {
+		t.Fatalf("1-slot node TotalDecodeTPS = %v, want 280", snap.Nodes[0].TotalDecodeTPS)
+	}
+	if snap.Nodes[0].Instances[0].DecodeTPS != 280.0 || snap.Nodes[0].Instances[0].AggregateDecodeTPS != 280.0 {
+		t.Fatalf("1-slot instance decode=%v agg=%v, want 280 / 280", snap.Nodes[0].Instances[0].DecodeTPS, snap.Nodes[0].Instances[0].AggregateDecodeTPS)
+	}
+
+	// 3) 4/4 slots on node-cuda (100 t/s per slot = 400 t/s) + second active instance on node-cuda (1/2 at 75 t/s)
+	//    + active instance on node-rocm (2/2 at 90 t/s = 180 t/s).
+	st.Nodes["node-cuda"].Instances["inst_v100"].InFlight = 4
+	st.Nodes["node-cuda"].Instances["inst_side"] = &types.InstanceState{
+		ID:         "inst_side",
+		NodeID:     "node-cuda",
+		Recipe:     "qwen4-v100-fnfl",
+		Model:      "qwen4",
+		Status:     types.InstanceReady,
+		SlotsTotal: 2,
+		InFlight:   1,
+		Rates: types.RateEWMA{
+			DecodeTPS: map[int]float64{1: 75.0},
+		},
+	}
+	st.Nodes["node-rocm"].Instances["inst_pc"] = &types.InstanceState{
+		ID:         "inst_pc",
+		NodeID:     "node-rocm",
+		Recipe:     "qwen4-pc-fnfl",
+		Model:      "qwen4",
+		Status:     types.InstanceReady,
+		SlotsTotal: 2,
+		InFlight:   2,
+		Rates: types.RateEWMA{
+			DecodeTPS: map[int]float64{2: 90.0},
+		},
+	}
+
+	snap = eng.StatusSnapshot()
+	dash := eng.DashboardSnapshot()
+
+	if snap.TotalDecodeTPS != 655.0 {
+		t.Fatalf("multi-node fleet TotalDecodeTPS = %v, want 655 (400 + 75 + 180)", snap.TotalDecodeTPS)
+	}
+	if dash.Summary.TotalDecodeTPS != snap.TotalDecodeTPS {
+		t.Fatalf("DashboardSummary.TotalDecodeTPS = %v != StatusSnapshot.TotalDecodeTPS = %v", dash.Summary.TotalDecodeTPS, snap.TotalDecodeTPS)
+	}
+
+	byNode := make(map[string]NodeStatusSummary, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		byNode[n.ID] = n
+	}
+	if got := byNode["node-cuda"].TotalDecodeTPS; got != 475.0 {
+		t.Fatalf("node-cuda TotalDecodeTPS = %v, want 475", got)
+	}
+	if got := byNode["node-rocm"].TotalDecodeTPS; got != 180.0 {
+		t.Fatalf("node-rocm TotalDecodeTPS = %v, want 180", got)
+	}
+	for _, inst := range byNode["node-cuda"].Instances {
+		if inst.ID == "inst_v100" {
+			if inst.DecodeTPS != 100.0 || inst.AggregateDecodeTPS != 400.0 {
+				t.Fatalf("inst_v100 decode=%v agg=%v, want 100 / 400", inst.DecodeTPS, inst.AggregateDecodeTPS)
+			}
+		}
+	}
+}
