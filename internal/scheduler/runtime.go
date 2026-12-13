@@ -11,43 +11,49 @@ import (
 
 // StatusSnapshot is a safe, JSON-serializable view of live cluster state for /v1/tarmac/status.
 type StatusSnapshot struct {
-	Timestamp time.Time              `json:"timestamp"`
-	QueueLen  int                    `json:"queue_len"`
-	Active    int                    `json:"active_requests"`
-	Pins      map[string]PinOverride `json:"pins,omitempty"`
-	Nodes     []NodeStatusSummary    `json:"nodes"`
+	Timestamp      time.Time              `json:"timestamp"`
+	QueueLen       int                    `json:"queue_len"`
+	Active         int                    `json:"active_requests"`
+	TotalDecodeTPS float64                `json:"total_decode_tps,omitempty"`
+	Pins           map[string]PinOverride `json:"pins,omitempty"`
+	Nodes          []NodeStatusSummary    `json:"nodes"`
 }
 
 // NodeStatusSummary summarizes one node's live state for operators and API clients.
 type NodeStatusSummary struct {
-	ID            string                  `json:"id"`
-	Health        types.NodeHealth        `json:"health"`
-	DataAddr      string                  `json:"data_addr,omitempty"`
-	Host          types.HostState         `json:"host"`
-	GPUs          []types.GPUState        `json:"gpus,omitempty"`
-	Instances     []InstanceStatusSummary `json:"instances,omitempty"`
-	Leases        []types.LeaseState      `json:"leases,omitempty"`
-	PendingStarts []string                `json:"pending_starts,omitempty"`
-	StartFailures []types.StartFailure    `json:"start_failures,omitempty"`
-	Recipes       []string                `json:"available_recipes,omitempty"`
+	ID             string                  `json:"id"`
+	Health         types.NodeHealth        `json:"health"`
+	DataAddr       string                  `json:"data_addr,omitempty"`
+	Host           types.HostState         `json:"host"`
+	GPUs           []types.GPUState        `json:"gpus,omitempty"`
+	Instances      []InstanceStatusSummary `json:"instances,omitempty"`
+	Leases         []types.LeaseState      `json:"leases,omitempty"`
+	PendingStarts  []string                `json:"pending_starts,omitempty"`
+	StartFailures  []types.StartFailure    `json:"start_failures,omitempty"`
+	Recipes        []string                `json:"available_recipes,omitempty"`
+	TotalDecodeTPS float64                 `json:"total_decode_tps,omitempty"`
 }
 
 // InstanceStatusSummary summarizes one running engine instance.
+// DecodeTPS is the per-slot decode speed at current concurrency (kept intact for routing
+// and backwards-compatible consumers). AggregateDecodeTPS is the active aggregate decode
+// throughput across in-flight slots (DecodeTPS * InFlight when InFlight > 0, else 0).
 type InstanceStatusSummary struct {
-	ID             string               `json:"id"`
-	Recipe         string               `json:"recipe"`
-	Model          string               `json:"model,omitempty"`
-	Service        string               `json:"service,omitempty"`
-	Status         types.InstanceStatus `json:"status"`
-	Upstream       string               `json:"upstream,omitempty"`
-	AllocatedGPUs  []string             `json:"allocated_gpus,omitempty"`
-	InFlight       int                  `json:"in_flight"`
-	SlotsTotal     int                  `json:"slots_total"`
-	DecodeTPS      float64              `json:"decode_tps"`
-	PrefillTPS     float64              `json:"prefill_tps"`
-	CachedSessions int                  `json:"cached_sessions"`
-	Quarantined    bool                 `json:"quarantined,omitempty"`
-	LastError      string               `json:"last_error,omitempty"`
+	ID                 string               `json:"id"`
+	Recipe             string               `json:"recipe"`
+	Model              string               `json:"model,omitempty"`
+	Service            string               `json:"service,omitempty"`
+	Status             types.InstanceStatus `json:"status"`
+	Upstream           string               `json:"upstream,omitempty"`
+	AllocatedGPUs      []string             `json:"allocated_gpus,omitempty"`
+	InFlight           int                  `json:"in_flight"`
+	SlotsTotal         int                  `json:"slots_total"`
+	DecodeTPS          float64              `json:"decode_tps"`
+	AggregateDecodeTPS float64              `json:"aggregate_decode_tps,omitempty"`
+	PrefillTPS         float64              `json:"prefill_tps"`
+	CachedSessions     int                  `json:"cached_sessions"`
+	Quarantined        bool                 `json:"quarantined,omitempty"`
+	LastError          string               `json:"last_error,omitempty"`
 }
 
 // Wait blocks until a queued request is dispatched (ActionRoute or ActionReject) or ctx is cancelled.
@@ -484,6 +490,7 @@ func (e *Engine) statusSnapshotLocked() StatusSnapshot {
 	sort.Strings(nodeIDs)
 
 	nodes := make([]NodeStatusSummary, 0, len(nodeIDs))
+	fleetTotalDec := 0.0
 	for _, id := range nodeIDs {
 		n := e.state.Nodes[id]
 		recNames := make([]string, 0, len(n.AvailableRecipes))
@@ -499,26 +506,34 @@ func (e *Engine) statusSnapshotLocked() StatusSnapshot {
 		sort.Strings(instIDs)
 
 		insts := make([]InstanceStatusSummary, 0, len(instIDs))
+		nodeTotalDec := 0.0
 		for _, iid := range instIDs {
 			inst := n.Instances[iid]
 			rec := n.AvailableRecipes[inst.Recipe]
 			prefill, decode, _ := effectiveRates(rec, inst, maxInt(1, inst.InFlight))
+			perSlotDec := round2(decode)
+			aggDec := 0.0
+			if inst.InFlight > 0 {
+				aggDec = round2(perSlotDec * float64(inst.InFlight))
+				nodeTotalDec += aggDec
+			}
 			quarantined := !inst.QuarantinedUntil.IsZero() && e.state.Now.Before(inst.QuarantinedUntil)
 			insts = append(insts, InstanceStatusSummary{
-				ID:             inst.ID,
-				Recipe:         inst.Recipe,
-				Model:          inst.Model,
-				Service:        inst.Service,
-				Status:         inst.Status,
-				Upstream:       firstNonEmpty(inst.UpstreamURL, rec.Protocol.Upstream),
-				AllocatedGPUs:  append([]string(nil), inst.AllocatedGPUs...),
-				InFlight:       inst.InFlight,
-				SlotsTotal:     inst.SlotsTotal,
-				DecodeTPS:      round2(decode),
-				PrefillTPS:     round2(prefill),
-				CachedSessions: len(inst.SessionLRU),
-				Quarantined:    quarantined,
-				LastError:      inst.LastError,
+				ID:                 inst.ID,
+				Recipe:             inst.Recipe,
+				Model:              inst.Model,
+				Service:            inst.Service,
+				Status:             inst.Status,
+				Upstream:           firstNonEmpty(inst.UpstreamURL, rec.Protocol.Upstream),
+				AllocatedGPUs:      append([]string(nil), inst.AllocatedGPUs...),
+				InFlight:           inst.InFlight,
+				SlotsTotal:         inst.SlotsTotal,
+				DecodeTPS:          perSlotDec,
+				AggregateDecodeTPS: aggDec,
+				PrefillTPS:         round2(prefill),
+				CachedSessions:     len(inst.SessionLRU),
+				Quarantined:        quarantined,
+				LastError:          inst.LastError,
 			})
 		}
 
@@ -544,25 +559,30 @@ func (e *Engine) statusSnapshotLocked() StatusSnapshot {
 		}
 		sort.Slice(startFailures, func(i, j int) bool { return startFailures[i].Recipe < startFailures[j].Recipe })
 
+		nodeTotalDec = round2(nodeTotalDec)
+		fleetTotalDec += nodeTotalDec
+
 		nodes = append(nodes, NodeStatusSummary{
-			ID:            n.ID,
-			Health:        n.Health,
-			DataAddr:      n.DataAddr,
-			Host:          n.Host,
-			GPUs:          append([]types.GPUState(nil), n.GPUs...),
-			Instances:     insts,
-			Leases:        leases,
-			PendingStarts: pendingStarts,
-			StartFailures: startFailures,
-			Recipes:       recNames,
+			ID:             n.ID,
+			Health:         n.Health,
+			DataAddr:       n.DataAddr,
+			Host:           n.Host,
+			GPUs:           append([]types.GPUState(nil), n.GPUs...),
+			Instances:      insts,
+			Leases:         leases,
+			PendingStarts:  pendingStarts,
+			StartFailures:  startFailures,
+			Recipes:        recNames,
+			TotalDecodeTPS: nodeTotalDec,
 		})
 	}
 
 	return StatusSnapshot{
-		Timestamp: e.state.Now,
-		QueueLen:  len(e.queue),
-		Active:    len(e.active),
-		Pins:      pins,
-		Nodes:     nodes,
+		Timestamp:      e.state.Now,
+		QueueLen:       len(e.queue),
+		Active:         len(e.active),
+		TotalDecodeTPS: round2(fleetTotalDec),
+		Pins:           pins,
+		Nodes:          nodes,
 	}
 }

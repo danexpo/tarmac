@@ -377,7 +377,7 @@ func (e *Engine) DashboardSnapshot() DashboardSnapshot {
 	}
 
 	// Summary rollups
-	totalDec := 0.0
+	totalDec := status.TotalDecodeTPS
 	totalPre := 0.0
 	totalPower := 0.0
 	hasPower := false
@@ -394,7 +394,6 @@ func (e *Engine) DashboardSnapshot() DashboardSnapshot {
 		}
 		for _, inst := range n.Instances {
 			if inst.InFlight > 0 {
-				totalDec += inst.DecodeTPS * float64(inst.InFlight)
 				totalPre += inst.PrefillTPS
 			}
 		}

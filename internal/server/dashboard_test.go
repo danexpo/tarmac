@@ -424,6 +424,80 @@ func TestStatsHandlerReadOnlyRoutesUnchanged(t *testing.T) {
 	}
 }
 
+func TestStatsAndDashboardAggregateDecodeTPS(t *testing.T) {
+	srv, _ := newAdminTestServer(t, nil)
+	now := time.Now()
+	st := scheduler.NewFleetState(now)
+	st.Models = map[string]types.ModelSpec{
+		"qwen4": {ID: "qwen4", Listed: true, QualityOrder: []string{"qwen4-v100-fnfl"}},
+	}
+	st.Nodes["node-cuda"] = &types.NodeState{
+		ID:            "node-cuda",
+		Health:        types.NodeHealthy,
+		LastHeartbeat: now,
+		GPUs: []types.GPUState{
+			{PCIAddr: gpuA, BackendIndex: 0, Name: "V100", Backend: "cuda", VRAMTotalGB: 32},
+		},
+		Instances: map[string]*types.InstanceState{
+			"inst_v100": {
+				ID:            "inst_v100",
+				NodeID:        "node-cuda",
+				Recipe:        "qwen4-v100-fnfl",
+				Model:         "qwen4",
+				Status:        types.InstanceReady,
+				AllocatedGPUs: []string{gpuA},
+				SlotsTotal:    4,
+				InFlight:      4,
+				Rates: types.RateEWMA{
+					DecodeTPS: map[int]float64{3: 100.0},
+				},
+			},
+		},
+	}
+	aggEng := scheduler.NewEngine(st, scheduler.DefaultPolicy())
+	aggSrv := New(srv.Store, aggEng, srv.Proxy, nil)
+	h := aggSrv.StatsHandler()
+
+	// 1) /api/stats reports aggregate total_tps (400) and per-machine total_decode_tps (400) while preserving per-slot decode_tps (100).
+	statsRec := doReq(t, h, http.MethodGet, "/api/stats", "", "")
+	if statsRec.Code != http.StatusOK {
+		t.Fatalf("/api/stats: want 200, got %d", statsRec.Code)
+	}
+	var statsBody struct {
+		TotalTPS float64                       `json:"total_tps"`
+		Machines []scheduler.NodeStatusSummary `json:"machines"`
+	}
+	if err := json.Unmarshal(statsRec.Body.Bytes(), &statsBody); err != nil {
+		t.Fatalf("unmarshal /api/stats: %v", err)
+	}
+	if statsBody.TotalTPS != 400.0 {
+		t.Fatalf("/api/stats total_tps = %v, want 400", statsBody.TotalTPS)
+	}
+	if len(statsBody.Machines) != 1 || statsBody.Machines[0].TotalDecodeTPS != 400.0 {
+		t.Fatalf("/api/stats machines[0].total_decode_tps = %+v, want 400", statsBody.Machines)
+	}
+	inst := statsBody.Machines[0].Instances[0]
+	if inst.DecodeTPS != 100.0 || inst.AggregateDecodeTPS != 400.0 {
+		t.Fatalf("/api/stats instance decode_tps=%v aggregate_decode_tps=%v, want 100 / 400", inst.DecodeTPS, inst.AggregateDecodeTPS)
+	}
+
+	// 2) /api/dashboard exposes matching fleet, node, and instance decode throughput fields.
+	dashRec := doReq(t, h, http.MethodGet, "/api/dashboard", "", "")
+	if dashRec.Code != http.StatusOK {
+		t.Fatalf("/api/dashboard: want 200, got %d", dashRec.Code)
+	}
+	var dash scheduler.DashboardSnapshot
+	if err := json.Unmarshal(dashRec.Body.Bytes(), &dash); err != nil {
+		t.Fatalf("unmarshal /api/dashboard: %v", err)
+	}
+	if dash.Summary.TotalDecodeTPS != 400.0 || dash.Nodes[0].TotalDecodeTPS != 400.0 {
+		t.Fatalf("dashboard summary=%v node=%v, want 400 / 400", dash.Summary.TotalDecodeTPS, dash.Nodes[0].TotalDecodeTPS)
+	}
+	if dash.Nodes[0].Instances[0].DecodeTPS != 100.0 || dash.Nodes[0].Instances[0].AggregateDecodeTPS != 400.0 {
+		t.Fatalf("dashboard instance decode=%v agg=%v, want 100 / 400", dash.Nodes[0].Instances[0].DecodeTPS, dash.Nodes[0].Instances[0].AggregateDecodeTPS)
+	}
+}
+
 func TestDashboardHTMLAdminHooks(t *testing.T) {
 	srv, _ := newAdminTestServer(t, nil)
 	rec := doReq(t, srv.StatsHandler(), http.MethodGet, "/", "", "")
@@ -452,6 +526,9 @@ func TestDashboardHTMLAdminHooks(t *testing.T) {
 		"sessionStorage",
 		"'Authorization': 'Bearer '",
 		`data-act="reload"`,
+		"instAggDecodeTPS",
+		"nodeAggDecodeTPS",
+		"/slot)",
 		"#13171F", "#181D26", "#EDE7DA", "#D95B32", "#7FA3C4", "#5FA8A0", "#6EA887", "#D9A04A", "#D96464",
 	} {
 		if !strings.Contains(html, want) {

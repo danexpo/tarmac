@@ -116,47 +116,116 @@ func runStatus(args []string) error {
 		return enc.Encode(snap)
 	}
 
-	fmt.Printf("tarmac  active=%d  queued=%d  nodes=%d\n", snap.Active, snap.QueueLen, len(snap.Nodes))
-	if len(snap.Pins) > 0 {
-		fmt.Print("pins:")
-		for m, p := range snap.Pins {
-			fmt.Printf("  %s->%s@%s", m, p.Recipe, p.NodeID)
+	writeStatus(os.Stdout, snap)
+	return nil
+}
+
+func instanceAggregateDecodeTPS(inst scheduler.InstanceStatusSummary) float64 {
+	if inst.InFlight <= 0 {
+		return 0
+	}
+	if inst.AggregateDecodeTPS > 0 {
+		return inst.AggregateDecodeTPS
+	}
+	return inst.DecodeTPS * float64(inst.InFlight)
+}
+
+func nodeAggregateDecodeTPS(n scheduler.NodeStatusSummary) float64 {
+	if n.TotalDecodeTPS > 0 {
+		return n.TotalDecodeTPS
+	}
+	total := 0.0
+	for _, inst := range n.Instances {
+		total += instanceAggregateDecodeTPS(inst)
+	}
+	return total
+}
+
+func nodeActiveSlots(n scheduler.NodeStatusSummary) int {
+	slots := 0
+	for _, inst := range n.Instances {
+		if inst.InFlight > 0 {
+			slots += inst.InFlight
 		}
-		fmt.Println()
+	}
+	return slots
+}
+
+func snapshotAggregateDecodeTPS(snap scheduler.StatusSnapshot) float64 {
+	if snap.TotalDecodeTPS > 0 {
+		return snap.TotalDecodeTPS
+	}
+	total := 0.0
+	for _, n := range snap.Nodes {
+		total += nodeAggregateDecodeTPS(n)
+	}
+	return total
+}
+
+func formatInstanceDecodeTPS(inst scheduler.InstanceStatusSummary) string {
+	if inst.InFlight > 1 {
+		agg := instanceAggregateDecodeTPS(inst)
+		if agg > 0 || inst.DecodeTPS > 0 {
+			return fmt.Sprintf("%.1f (%.1f/slot)", agg, inst.DecodeTPS)
+		}
+	}
+	return fmt.Sprintf("%.1f", inst.DecodeTPS)
+}
+
+func writeStatus(w io.Writer, snap scheduler.StatusSnapshot) {
+	fleetDec := snapshotAggregateDecodeTPS(snap)
+	fmt.Fprintf(w, "tarmac  active=%d  queued=%d  nodes=%d", snap.Active, snap.QueueLen, len(snap.Nodes))
+	if fleetDec > 0 {
+		fmt.Fprintf(w, "  decode=%.1f t/s", fleetDec)
+	}
+	fmt.Fprintln(w)
+	if len(snap.Pins) > 0 {
+		fmt.Fprint(w, "pins:")
+		for m, p := range snap.Pins {
+			fmt.Fprintf(w, "  %s->%s@%s", m, p.Recipe, p.NodeID)
+		}
+		fmt.Fprintln(w)
 	}
 	for _, n := range snap.Nodes {
-		fmt.Printf("\n== %s [%s]", n.ID, n.Health)
+		fmt.Fprintf(w, "\n== %s [%s]", n.ID, n.Health)
 		if n.Host.RAMTotalGB > 0 {
-			fmt.Printf("  RAM %.1f/%.1f GB avail", n.Host.RAMAvailGB, n.Host.RAMTotalGB)
+			fmt.Fprintf(w, "  RAM %.1f/%.1f GB avail", n.Host.RAMAvailGB, n.Host.RAMTotalGB)
 		}
-		fmt.Println()
+		if nodeDec := nodeAggregateDecodeTPS(n); nodeDec > 0 {
+			if nodeActiveSlots(n) > 1 {
+				fmt.Fprintf(w, "  DEC %.1f t/s total", nodeDec)
+			} else {
+				fmt.Fprintf(w, "  DEC %.1f t/s", nodeDec)
+			}
+		}
+		fmt.Fprintln(w)
 		for _, g := range n.GPUs {
 			extra := ""
 			if g.ForeignBusy {
 				extra = " FOREIGN-BUSY"
 			}
-			fmt.Printf("  GPU %-12s %-14s VRAM %4.1f/%4.1f GB  %3d%%  %4.0fC  %4.0fW%s\n",
+			fmt.Fprintf(w, "  GPU %-12s %-14s VRAM %4.1f/%4.1f GB  %3d%%  %4.0fC  %4.0fW%s\n",
 				g.PCIAddr, g.Name, g.VRAMUsedGB, g.VRAMTotalGB, g.UtilPct, g.TempC, g.PowerW, extra)
 		}
 		if len(n.Instances) == 0 {
-			fmt.Println("  (no running instances)")
+			fmt.Fprintln(w, "  (no running instances)")
 		} else {
-			tw := tabwriter.NewWriter(os.Stdout, 2, 2, 2, ' ', 0)
+			tw := tabwriter.NewWriter(w, 2, 2, 2, ' ', 0)
 			fmt.Fprintln(tw, "  RECIPE\tMODEL\tSTATE\tSLOTS\tDEC t/s\tPRE t/s\tCACHE")
 			for _, inst := range n.Instances {
 				state := string(inst.Status)
 				if inst.Quarantined {
 					state += "!"
 				}
-				fmt.Fprintf(tw, "  %s\t%s\t%s\t%d/%d\t%.1f\t%.0f\t%d\n",
-					inst.Recipe, inst.Model, state, inst.InFlight, inst.SlotsTotal, inst.DecodeTPS, inst.PrefillTPS, inst.CachedSessions)
+				fmt.Fprintf(tw, "  %s\t%s\t%s\t%d/%d\t%s\t%.0f\t%d\n",
+					inst.Recipe, inst.Model, state, inst.InFlight, inst.SlotsTotal, formatInstanceDecodeTPS(inst), inst.PrefillTPS, inst.CachedSessions)
 			}
 			_ = tw.Flush()
 		}
 		shownErr := make(map[string]bool)
 		for _, inst := range n.Instances {
 			if inst.LastError != "" {
-				fmt.Printf("  ERROR %s: %s\n", inst.Recipe, inst.LastError)
+				fmt.Fprintf(w, "  ERROR %s: %s\n", inst.Recipe, inst.LastError)
 				shownErr[inst.Recipe] = true
 			}
 		}
@@ -166,14 +235,13 @@ func runStatus(args []string) error {
 				if msg == "" {
 					msg = "startup failed"
 				}
-				fmt.Printf("  START-FAIL %s: %s\n", sf.Recipe, msg)
+				fmt.Fprintf(w, "  START-FAIL %s: %s\n", sf.Recipe, msg)
 			}
 		}
 		for _, l := range n.Leases {
-			fmt.Printf("  LEASE %s (%s) owner=%s gpus=%v\n", l.ID, l.Purpose, l.Owner, l.AllocatedGPUs)
+			fmt.Fprintf(w, "  LEASE %s (%s) owner=%s gpus=%v\n", l.ID, l.Purpose, l.Owner, l.AllocatedGPUs)
 		}
 	}
-	return nil
 }
 
 func runExplain(args []string) error {
