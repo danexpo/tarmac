@@ -70,6 +70,7 @@ type Agent struct {
 	recipes      map[string]types.RecipeSpec
 	instances    map[string]*managedInstance
 	leases       map[string]types.ObservedLease
+	stoppingGPUs map[string]stoppingGPUState // PCI -> active stop count + post-stop VRAM-drain grace deadline
 	lastGPUs     []types.GPUState
 	lastHost     types.HostState
 	lastEpoch    int64
@@ -77,6 +78,13 @@ type Agent struct {
 
 	hbTrigger chan struct{}
 }
+
+type stoppingGPUState struct {
+	active int
+	until  time.Time
+}
+
+const stopVRAMGraceWindow = 5 * time.Second
 
 // New constructs an Agent (call Start/Run to begin heartbeat, watch, and proxy loops).
 func New(cfg Config) (*Agent, error) {
@@ -127,10 +135,11 @@ func New(cfg Config) (*Agent, error) {
 		httpClient: client,
 		proxyTrans: proxyTrans,
 		logger:     cfg.Logger,
-		recipes:    make(map[string]types.RecipeSpec),
-		instances:  make(map[string]*managedInstance),
-		leases:     make(map[string]types.ObservedLease),
-		hbTrigger:  make(chan struct{}, 1),
+		recipes:      make(map[string]types.RecipeSpec),
+		instances:    make(map[string]*managedInstance),
+		leases:       make(map[string]types.ObservedLease),
+		stoppingGPUs: make(map[string]stoppingGPUState),
+		hbTrigger:    make(chan struct{}, 1),
 	}
 	if err := a.loadRecipes(); err != nil {
 		return nil, err
@@ -477,6 +486,7 @@ func (a *Agent) probeHardware(ctx context.Context) {
 	}
 
 	a.mu.Lock()
+	now := time.Now()
 	managedPCI := make(map[string]bool)
 	for _, mi := range a.instances {
 		if mi.status == types.InstanceReady || mi.status == types.InstanceStarting {
@@ -490,6 +500,13 @@ func (a *Agent) probeHardware(ctx context.Context) {
 			for _, pci := range l.GPUs {
 				managedPCI[pci] = true
 			}
+		}
+	}
+	for pci, st := range a.stoppingGPUs {
+		if st.active > 0 || now.Before(st.until) {
+			managedPCI[pci] = true
+		} else {
+			delete(a.stoppingGPUs, pci)
 		}
 	}
 	threshold := a.cfg.ProbeConfig.ForeignBusyThresholdGB
@@ -750,6 +767,9 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 			// in-flight starts are stopped via context cancellation and post-Start cleanup below.
 			if mi.status != types.InstanceStarting || mi.handle.PID > 0 || mi.handle.UnitName != "" {
 				toStop = append(toStop, mi.handle)
+				a.beginStoppingGPUsLocked(mi.handle.GPUs)
+			} else if len(mi.handle.GPUs) > 0 {
+				a.markStoppingGraceLocked(mi.handle.GPUs)
 			}
 			delete(a.instances, id)
 		}
@@ -820,6 +840,9 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 			a.logger.Printf("stop %s (%s): %v", h.InstanceID, h.Recipe, err)
 		}
 		cancel()
+		a.mu.Lock()
+		a.endStoppingGPUsLocked(h.GPUs)
+		a.mu.Unlock()
 	}
 	if len(toStop) > 0 || len(toCancel) > 0 {
 		a.triggerHeartbeat()
@@ -845,6 +868,7 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 				if err != nil {
 					mi.status = types.InstanceFailed
 					mi.lastErr = err.Error()
+					a.markStoppingGraceLocked(mi.handle.GPUs)
 					a.logger.Printf("start %s (%s) failed: %v", job.di.InstanceID, job.di.Recipe, err)
 				} else {
 					mi.handle = handle
@@ -854,6 +878,9 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 				}
 				a.persistStateLocked()
 			}
+			if !stillTracked && err == nil {
+				a.beginStoppingGPUsLocked(handle.GPUs)
+			}
 			a.mu.Unlock()
 			// If the instance was removed while Start was finishing, stop the engine immediately so it is never orphaned.
 			if !stillTracked && err == nil {
@@ -862,9 +889,45 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 					a.logger.Printf("stop orphaned %s (%s): %v", handle.InstanceID, handle.Recipe, serr)
 				}
 				cancel()
+				a.mu.Lock()
+				a.endStoppingGPUsLocked(handle.GPUs)
+				a.mu.Unlock()
 			}
 			a.triggerHeartbeat()
 		}()
+	}
+}
+
+func (a *Agent) beginStoppingGPUsLocked(gpus []string) {
+	for _, pci := range gpus {
+		st := a.stoppingGPUs[pci]
+		st.active++
+		a.stoppingGPUs[pci] = st
+	}
+}
+
+func (a *Agent) endStoppingGPUsLocked(gpus []string) {
+	until := time.Now().Add(stopVRAMGraceWindow)
+	for _, pci := range gpus {
+		st := a.stoppingGPUs[pci]
+		if st.active > 0 {
+			st.active--
+		}
+		if until.After(st.until) {
+			st.until = until
+		}
+		a.stoppingGPUs[pci] = st
+	}
+}
+
+func (a *Agent) markStoppingGraceLocked(gpus []string) {
+	until := time.Now().Add(stopVRAMGraceWindow)
+	for _, pci := range gpus {
+		st := a.stoppingGPUs[pci]
+		if until.After(st.until) {
+			st.until = until
+		}
+		a.stoppingGPUs[pci] = st
 	}
 }
 

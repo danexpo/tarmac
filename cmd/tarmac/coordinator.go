@@ -27,15 +27,16 @@ import (
 )
 
 type coordinatorApp struct {
-	cfgPath    string
-	recipesDir string
-	store      *config.Store
-	engine     *scheduler.Engine
-	proxy      *proxy.Handler
-	server     *server.Server
-	poller     *telemetry.Poller
-	saver      *persist.DebouncedSaver
-	logger     *log.Logger
+	cfgPath     string
+	recipesDir  string
+	store       *config.Store
+	engine      *scheduler.Engine
+	proxy       *proxy.Handler
+	server      *server.Server
+	poller      *telemetry.Poller
+	saver       *persist.DebouncedSaver
+	recipeCache *persist.RecipeCache
+	logger      *log.Logger
 }
 
 func newCoordinatorApp(cfgPath, recipesDir string, pollInterval time.Duration, logger *log.Logger) (*coordinatorApp, error) {
@@ -112,13 +113,28 @@ func newCoordinatorApp(cfgPath, recipesDir string, pollInterval time.Duration, l
 		)
 	}
 
+	recipesPath := ""
+	if cfg.StateDir != "" {
+		recipesPath = filepath.Join(cfg.StateDir, "known-recipes.json")
+	}
+	recipeCache, rcErr := persist.NewRecipeCache(recipesPath, func(err error) {
+		logger.Printf("recipes persist error: %v", err)
+	})
+	if rcErr != nil {
+		logger.Printf("warning: %v (starting with empty recipe cache)", rcErr)
+	}
+	if len(nodeRecipes) > 0 {
+		recipeCache.MergeAll(nodeRecipes)
+	}
+
 	app := &coordinatorApp{
-		cfgPath:    cfgPath,
-		recipesDir: recipesDir,
-		store:      store,
-		engine:     eng,
-		saver:      saver,
-		logger:     logger,
+		cfgPath:     cfgPath,
+		recipesDir:  recipesDir,
+		store:       store,
+		engine:      eng,
+		saver:       saver,
+		recipeCache: recipeCache,
+		logger:      logger,
 	}
 
 	prx := proxy.NewHandler(store, eng, envelope.NewRatioCalibrator())
@@ -127,6 +143,8 @@ func newCoordinatorApp(cfgPath, recipesDir string, pollInterval time.Duration, l
 	}
 	app.proxy = prx
 	app.server = server.New(store, eng, prx, app.Reload)
+	app.server.KnownRecipes = recipeCache.Snapshot
+	app.server.OnNodeRecipes = recipeCache.Update
 
 	// Seed nodes + external poller targets from loaded recipes.
 	targets := app.syncNodesAndTargets(nodeRecipes)
@@ -221,6 +239,9 @@ func (a *coordinatorApp) Reload() error {
 	}
 	a.engine.UpdateModels(cfg.Models)
 	a.engine.SetPolicy(policyFromConfig(cfg.Scheduler))
+	if a.recipeCache != nil && len(nodeRecipes) > 0 {
+		a.recipeCache.MergeAll(nodeRecipes)
+	}
 	targets := a.syncNodesAndTargets(nodeRecipes)
 	a.poller.UpdateTargets(targets)
 	a.logger.Printf("config reloaded: %d models, %d external targets", len(cfg.Models), len(targets))

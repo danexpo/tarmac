@@ -65,6 +65,8 @@ func main() {
 		err = runEnv(os.Args[2:])
 	case "export":
 		err = runExport(os.Args[2:])
+	case "sync-client":
+		err = runSyncClient(os.Args[2:])
 	case "help", "-h", "--help":
 		printUsage()
 		return
@@ -145,5 +147,6 @@ Usage:
   tarmac reload
   tarmac env claude  (--config <coordinator.yaml> | --url URL) (--model <id> | --list)
   tarmac export      <pi|t3|claude|inventory> --config <coordinator.yaml> [flags]
+  tarmac sync-client [--url URL] [--key-file PATH] [--dry-run] [--quiet] [--rollback ID]
   tarmac version`)
 }
