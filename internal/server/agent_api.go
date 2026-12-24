@@ -54,6 +54,9 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	desired := s.Engine.ApplyAgentHeartbeat(hb)
+	if s.OnNodeRecipes != nil && hb.AvailableRecipes != nil {
+		s.OnNodeRecipes(hb.NodeID, hb.AvailableRecipes)
+	}
 	writeJSON(w, http.StatusOK, desired)
 }
 

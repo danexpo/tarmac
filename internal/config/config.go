@@ -34,8 +34,9 @@ type CoordinatorConfig struct {
 	StatsListen       string          `yaml:"stats_listen,omitempty"`
 	ClusterSecretFile string          `yaml:"cluster_secret_file"`
 	StateDir          string          `yaml:"state_dir,omitempty"`
-	APIKeys           []APIKeySpec    `yaml:"api_keys"`
-	Scheduler         SchedulerConfig `yaml:"scheduler"`
+	APIKeys           []APIKeySpec        `yaml:"api_keys"`
+	Scheduler         SchedulerConfig     `yaml:"scheduler"`
+	Client            *types.ClientConfig `yaml:"client,omitempty"`
 	// Models is keyed by primary model ID; each ModelSpec.ID is filled in from its key.
 	Models map[string]types.ModelSpec `yaml:"models"`
 
@@ -382,6 +383,9 @@ func (cfg *CoordinatorConfig) validateModels() error {
 	if err := cfg.validateClientHints(ids, owner); err != nil {
 		return err
 	}
+	if err := cfg.validateClientConfig(owner); err != nil {
+		return err
+	}
 	return cfg.validateFallbacks(ids, owner)
 }
 
@@ -416,6 +420,14 @@ func validateOneClientHints(where string, h *types.ClientHints, owner map[string
 	if h.AutoCompactWindow < 0 {
 		return fmt.Errorf("%s: auto_compact_window must be >= 0", where)
 	}
+	if h.CompactionReserveTokens < 0 {
+		return fmt.Errorf("%s: compaction_reserve_tokens must be >= 0", where)
+	}
+	switch h.DefaultThinkingLevel {
+	case "", "off", "minimal", "low", "medium", "high", "xhigh":
+	default:
+		return fmt.Errorf("%s: default_thinking_level %q is invalid (want off, minimal, low, medium, high, or xhigh)", where, h.DefaultThinkingLevel)
+	}
 	switch h.ThinkingFormat {
 	case "", "openai", "chat-template":
 	default:
@@ -437,6 +449,20 @@ func validateOneClientHints(where string, h *types.ClientHints, owner map[string
 			return fmt.Errorf("%s: duplicate surface %q", where, s)
 		}
 		seen[s] = true
+	}
+	return nil
+}
+
+func (cfg *CoordinatorConfig) validateClientConfig(owner map[string]string) error {
+	if cfg.Client == nil || cfg.Client.Pi == nil {
+		return nil
+	}
+	dm := strings.TrimSpace(cfg.Client.Pi.DefaultModel)
+	cfg.Client.Pi.DefaultModel = dm
+	if dm != "" {
+		if _, ok := owner[dm]; !ok {
+			return fmt.Errorf("client.pi.default_model %q is not a defined model or alias", dm)
+		}
 	}
 	return nil
 }

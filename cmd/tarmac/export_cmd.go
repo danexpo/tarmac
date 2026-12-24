@@ -19,13 +19,15 @@ func runExport(args []string) error {
 
 func runExportTo(args []string, stdout io.Writer) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: tarmac export <pi|t3|claude|inventory> --config <coordinator.yaml> [flags]")
+		return fmt.Errorf("usage: tarmac export <pi|pi-settings|t3|claude|inventory> --config <coordinator.yaml> [flags]")
 	}
 	sub := args[0]
 	rest := args[1:]
 	switch sub {
 	case "pi":
 		return runExportPi(rest, stdout)
+	case "pi-settings":
+		return runExportPiSettings(rest, stdout)
 	case "t3":
 		return runExportT3(rest, stdout)
 	case "claude":
@@ -34,14 +36,15 @@ func runExportTo(args []string, stdout io.Writer) error {
 		return runExportInventory(rest, stdout)
 	case "-h", "--help", "help":
 		fmt.Fprint(stdout, `Usage:
-  tarmac export pi        --config <coordinator.yaml> [--url URL] [--provider localai] [--key-file PATH] [--existing PATH] [--out PATH]
-  tarmac export t3        --config <coordinator.yaml> [--instance localClaude] [--merge-settings PATH] [--array] [--out PATH]
-  tarmac export claude    --config <coordinator.yaml> [--out PATH]
-  tarmac export inventory --config <coordinator.yaml> [--recipes DIR] [--format json|markdown] [--out PATH]
+  tarmac export pi          --config <coordinator.yaml> [--url URL] [--provider localai] [--key-file PATH] [--existing PATH] [--out PATH]
+  tarmac export pi-settings --config <coordinator.yaml> [--provider localai] [--existing PATH] [--personal] [--force-default-model] [--out PATH]
+  tarmac export t3          --config <coordinator.yaml> [--instance localClaude] [--merge-settings PATH] [--array] [--out PATH]
+  tarmac export claude      --config <coordinator.yaml> [--out PATH]
+  tarmac export inventory   --config <coordinator.yaml> [--recipes DIR] [--format json|markdown] [--out PATH]
 `)
 		return nil
 	default:
-		return fmt.Errorf("unknown export target %q (want pi, t3, claude, or inventory)", sub)
+		return fmt.Errorf("unknown export target %q (want pi, pi-settings, t3, claude, or inventory)", sub)
 	}
 }
 
@@ -88,6 +91,46 @@ func runExportPi(args []string, stdout io.Writer) error {
 		return err
 	}
 	return writeExportOutput(*outPath, data, 0o600, stdout)
+}
+
+func runExportPiSettings(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("export pi-settings", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to coordinator.yaml")
+	provider := fs.String("provider", "localai", "Pi provider prefix in settings.json")
+	existing := fs.String("existing", "", "optional existing Pi settings.json to merge into")
+	personal := fs.Bool("personal", false, "do not set or repair defaultProvider/defaultModel (for personal ~/.pi/agent/settings.json)")
+	forceDefault := fs.Bool("force-default-model", false, "overwrite defaultModel even if current model is active")
+	outPath := fs.String("out", "", "optional output file path (writes atomically; default stdout)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *cfgPath == "" {
+		return fmt.Errorf("--config is required")
+	}
+	cfg, err := config.LoadCoordinatorConfigWithOptions(*cfgPath, config.LoadOptions{AllowMissingSecrets: true})
+	if err != nil {
+		return err
+	}
+	var existingData []byte
+	if *existing != "" {
+		existingData, err = os.ReadFile(*existing)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("read --existing: %w", err)
+		}
+	}
+	var piDef *types.PiClientDefaults
+	if cfg.Client != nil {
+		piDef = cfg.Client.Pi
+	}
+	data, _, err := export.MergePiSettings(existingData, export.BuildCatalog(cfg), piDef, export.PiSettingsOptions{
+		Provider:          *provider,
+		AllowDefaultModel: !*personal,
+		ForceDefaultModel: *forceDefault,
+	})
+	if err != nil {
+		return err
+	}
+	return writeExportOutput(*outPath, data, 0o644, stdout)
 }
 
 func runExportT3(args []string, stdout io.Writer) error {

@@ -13,6 +13,7 @@ type usageMetrics struct {
 	CompletionTokens int
 	PromptMS         float64
 	PredictedMS      float64
+	StreamError      bool
 }
 
 // sseUsageSniffer inspects SSE lines incrementally as chunks stream through,
@@ -59,10 +60,11 @@ func (s *sseUsageSniffer) parseLine(line []byte) {
 	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
 		return
 	}
-	// Fast path: ignore chunks that don't mention usage, timings, or token counts.
+	// Fast path: ignore chunks that don't mention usage, timings, token counts, or errors.
 	if !bytes.Contains(payload, []byte("usage")) &&
 		!bytes.Contains(payload, []byte("input_tokens")) &&
-		!bytes.Contains(payload, []byte("timings")) {
+		!bytes.Contains(payload, []byte("timings")) &&
+		!bytes.Contains(payload, []byte(`"error"`)) {
 		return
 	}
 	s.extractFromJSON(payload)
@@ -70,7 +72,9 @@ func (s *sseUsageSniffer) parseLine(line []byte) {
 
 func (s *sseUsageSniffer) extractFromJSON(data []byte) {
 	var raw struct {
-		Usage   *jsonUsage `json:"usage"`
+		Type    string          `json:"type"`
+		Error   json.RawMessage `json:"error"`
+		Usage   *jsonUsage      `json:"usage"`
 		Timings *struct {
 			PromptN     int     `json:"prompt_n"`
 			CacheN      int     `json:"cache_n"`
@@ -87,6 +91,12 @@ func (s *sseUsageSniffer) extractFromJSON(data []byte) {
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return
+	}
+	if len(raw.Error) > 0 && !bytes.Equal(bytes.TrimSpace(raw.Error), []byte("null")) {
+		s.metrics.StreamError = true
+	}
+	if raw.Type == "error" {
+		s.metrics.StreamError = true
 	}
 	if raw.Usage != nil {
 		s.merge(raw.Usage)

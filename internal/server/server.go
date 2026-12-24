@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -18,11 +20,13 @@ import (
 
 // Server wires the Tarmac data plane, llama-swap compatibility shim, control plane, and stats endpoints.
 type Server struct {
-	Store    *config.Store
-	Engine   *scheduler.Engine
-	Proxy    *proxy.Handler
-	OnReload func() error
-	JoinAPI  *discovery.JoinAPI
+	Store         *config.Store
+	Engine        *scheduler.Engine
+	Proxy         *proxy.Handler
+	OnReload      func() error
+	JoinAPI       *discovery.JoinAPI
+	KnownRecipes  func() map[string]map[string]types.RecipeSpec
+	OnNodeRecipes func(nodeID string, recipes map[string]types.RecipeSpec)
 }
 
 // New creates a coordinator HTTP Server.
@@ -509,20 +513,77 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.Store.Get()
-	full := export.BuildClaudeManifest(cfg)
-	filtered := export.ClaudeManifest{
-		AllowedModels: make([]string, 0, len(full.AllowedModels)),
-		Models:        make(map[string]export.ClaudeModelEntry, len(full.Models)),
-	}
-	for _, id := range full.AllowedModels {
-		rm, found := config.ResolveModel(cfg, id)
+	allEntries := export.BuildCatalog(cfg)
+	filteredEntries := make([]export.CatalogEntry, 0, len(allEntries))
+	allowedModels := make(map[string]bool, len(allEntries))
+	for _, e := range allEntries {
+		rm, found := config.ResolveModel(cfg, e.ID)
 		if !found || !config.AllowResolved(key, rm) {
 			continue
 		}
-		filtered.AllowedModels = append(filtered.AllowedModels, id)
-		filtered.Models[id] = full.Models[id]
+		filteredEntries = append(filteredEntries, e)
+		allowedModels[e.ID] = true
+		allowedModels[e.PrimaryModel] = true
 	}
-	writeJSON(w, http.StatusOK, filtered)
+
+	var filteredRecipes map[string]map[string]types.RecipeSpec
+	if s.KnownRecipes != nil {
+		raw := s.KnownRecipes()
+		if len(raw) > 0 {
+			filteredRecipes = make(map[string]map[string]types.RecipeSpec, len(raw))
+			for nodeID, recs := range raw {
+				for rName, rec := range recs {
+					allowed := false
+					if rec.Model != "" {
+						allowed = allowedModels[rec.Model]
+					} else if rec.Service != "" {
+						allowed = config.AllowService(key, rec.Service)
+					}
+					if !allowed {
+						continue
+					}
+					if filteredRecipes[nodeID] == nil {
+						filteredRecipes[nodeID] = make(map[string]types.RecipeSpec)
+					}
+					filteredRecipes[nodeID][rName] = rec
+				}
+			}
+		}
+	}
+
+	var defaults *types.ClientConfig
+	if cfg.Client != nil {
+		var piDefaults *types.PiClientDefaults
+		if cfg.Client.Pi != nil {
+			dm := cfg.Client.Pi.DefaultModel
+			if dm == "" || allowedModels[dm] {
+				piDefaults = &types.PiClientDefaults{DefaultModel: dm}
+			}
+		}
+		if piDefaults != nil {
+			defaults = &types.ClientConfig{Pi: piDefaults}
+		}
+	}
+
+	payload := export.BuildClientCatalog(filteredEntries, defaults, filteredRecipes)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "encode catalog failed"})
+		return
+	}
+	body = append(body, '\n')
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", etag)
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == etag || inm == "W/"+etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
 }
 
 func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {

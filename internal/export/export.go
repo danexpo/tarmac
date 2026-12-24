@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/danexpo/tarmac/internal/config"
 	"github.com/danexpo/tarmac/internal/types"
@@ -20,31 +22,40 @@ const (
 	SurfacePi     = "pi"
 	SurfaceT3     = "t3"
 	SurfaceClaude = "claude"
+
+	// ClientCatalogVersion identifies the schema version returned by GET /v1/tarmac/catalog.
+	ClientCatalogVersion = 2
+
+	// Marker comments delimiting the auto-synced inventory table inside AGENTS.md.
+	AgentsInventoryBegin = "<!-- BEGIN TARMAC-FLEET-INVENTORY -->"
+	AgentsInventoryEnd   = "<!-- END TARMAC-FLEET-INVENTORY -->"
 )
 
 // CatalogEntry is one resolved logical model or alias ready for client export.
 type CatalogEntry struct {
-	ID                 string             `json:"id"`
-	PrimaryModel       string             `json:"primary_model"`
-	IsAlias            bool               `json:"is_alias"`
-	DisplayName        string             `json:"display_name"`
-	Listed             bool               `json:"listed"`
-	ContextWindow      int                `json:"context_window"`
-	MaxOutputTokens    int                `json:"max_output_tokens"`
-	AutoCompactWindow  int                `json:"auto_compact_window,omitempty"`
-	Vision             bool               `json:"vision"`
-	Tools              bool               `json:"tools"`
-	Reasoning          bool               `json:"reasoning"`
-	ThinkingFormat     string             `json:"thinking_format"`
-	ChatTemplateKwargs map[string]any     `json:"chat_template_kwargs,omitempty"`
-	ThinkingLevelMap   map[string]*string `json:"thinking_level_map,omitempty"`
-	HaikuModel         string             `json:"haiku_model,omitempty"`
-	PinRecipe          string             `json:"pin_recipe,omitempty"`
-	PriorityOverride   string             `json:"priority_override,omitempty"`
-	CandidateRecipes   []string           `json:"candidate_recipes,omitempty"`
-	Surfaces           []string           `json:"surfaces"`
-	Order              int                `json:"order,omitempty"`
-	Note               string             `json:"note,omitempty"`
+	ID                      string             `json:"id"`
+	PrimaryModel            string             `json:"primary_model"`
+	IsAlias                 bool               `json:"is_alias"`
+	DisplayName             string             `json:"display_name"`
+	Listed                  bool               `json:"listed"`
+	ContextWindow           int                `json:"context_window"`
+	MaxOutputTokens         int                `json:"max_output_tokens"`
+	AutoCompactWindow       int                `json:"auto_compact_window,omitempty"`
+	Vision                  bool               `json:"vision"`
+	Tools                   bool               `json:"tools"`
+	Reasoning               bool               `json:"reasoning"`
+	ThinkingFormat          string             `json:"thinking_format"`
+	ChatTemplateKwargs      map[string]any     `json:"chat_template_kwargs,omitempty"`
+	ThinkingLevelMap        map[string]*string `json:"thinking_level_map,omitempty"`
+	DefaultThinkingLevel    string             `json:"default_thinking_level,omitempty"`
+	CompactionReserveTokens int                `json:"compaction_reserve_tokens,omitempty"`
+	HaikuModel              string             `json:"haiku_model,omitempty"`
+	PinRecipe               string             `json:"pin_recipe,omitempty"`
+	PriorityOverride        string             `json:"priority_override,omitempty"`
+	CandidateRecipes        []string           `json:"candidate_recipes,omitempty"`
+	Surfaces                []string           `json:"surfaces"`
+	Order                   int                `json:"order,omitempty"`
+	Note                    string             `json:"note,omitempty"`
 }
 
 // HasSurface reports whether the entry is exported to the named surface.
@@ -230,6 +241,25 @@ func buildEntry(id string, isAlias bool, rm config.ResolvedModel, displayName st
 		haiku = aliasHints.HaikuModel
 	}
 
+	defaultThinking := ""
+	if parentHints != nil && parentHints.DefaultThinkingLevel != "" {
+		defaultThinking = parentHints.DefaultThinkingLevel
+	}
+	if aliasHints != nil && aliasHints.DefaultThinkingLevel != "" {
+		defaultThinking = aliasHints.DefaultThinkingLevel
+	}
+
+	// Compaction reserve tokens inherit from parent when the alias keeps the
+	// parent's context window (including an explicit override equal to parent context).
+	compactionReserve := 0
+	sameCtx := !isAlias || rm.ContextOverride == 0 || rm.ContextOverride == rm.Model.Guaranteed.Context
+	if sameCtx && parentHints != nil && parentHints.CompactionReserveTokens > 0 {
+		compactionReserve = parentHints.CompactionReserveTokens
+	}
+	if aliasHints != nil && aliasHints.CompactionReserveTokens > 0 {
+		compactionReserve = aliasHints.CompactionReserveTokens
+	}
+
 	// Per-entry metadata (surfaces, order, note) do not inherit across aliases.
 	own := parentHints
 	if isAlias {
@@ -258,27 +288,29 @@ func buildEntry(id string, isAlias bool, rm config.ResolvedModel, displayName st
 	}
 
 	return CatalogEntry{
-		ID:                 id,
-		PrimaryModel:       rm.ModelID,
-		IsAlias:            isAlias,
-		DisplayName:        displayName,
-		Listed:             rm.Model.Listed && !isAlias,
-		ContextWindow:      ctxTokens,
-		MaxOutputTokens:    maxOut,
-		AutoCompactWindow:  autoCompact,
-		Vision:             rm.Envelope.Vision,
-		Tools:              rm.Envelope.Tools,
-		Reasoning:          reasoning,
-		ThinkingFormat:     thinkingFormat,
-		ChatTemplateKwargs: chatKwargs,
-		ThinkingLevelMap:   levelMap,
-		HaikuModel:         haiku,
-		PinRecipe:          rm.PinRecipe,
-		PriorityOverride:   prio,
-		CandidateRecipes:   rm.CandidateRecipes(),
-		Surfaces:           surfaces,
-		Order:              order,
-		Note:               note,
+		ID:                      id,
+		PrimaryModel:            rm.ModelID,
+		IsAlias:                 isAlias,
+		DisplayName:             displayName,
+		Listed:                  rm.Model.Listed && !isAlias,
+		ContextWindow:           ctxTokens,
+		MaxOutputTokens:         maxOut,
+		AutoCompactWindow:       autoCompact,
+		Vision:                  rm.Envelope.Vision,
+		Tools:                   rm.Envelope.Tools,
+		Reasoning:               reasoning,
+		ThinkingFormat:          thinkingFormat,
+		ChatTemplateKwargs:      chatKwargs,
+		ThinkingLevelMap:        levelMap,
+		DefaultThinkingLevel:    defaultThinking,
+		CompactionReserveTokens: compactionReserve,
+		HaikuModel:              haiku,
+		PinRecipe:               rm.PinRecipe,
+		PriorityOverride:        prio,
+		CandidateRecipes:        rm.CandidateRecipes(),
+		Surfaces:                surfaces,
+		Order:                   order,
+		Note:                    note,
 	}
 }
 
@@ -351,6 +383,12 @@ type piProvider struct {
 // opts.APIKey inherits the existing provider's apiKey (or baseUrl if opts.BaseURL
 // is empty).
 func BuildPiModelsJSON(cfg *config.CoordinatorConfig, opts PiOptions) ([]byte, error) {
+	return BuildPiModelsFromCatalog(BuildCatalog(cfg), opts)
+}
+
+// BuildPiModelsFromCatalog generates a Pi models.json document directly from
+// pre-resolved catalog entries (for example from GET /v1/tarmac/catalog).
+func BuildPiModelsFromCatalog(catalog []CatalogEntry, opts PiOptions) ([]byte, error) {
 	providerName := strings.TrimSpace(opts.Provider)
 	if providerName == "" {
 		providerName = "localai"
@@ -396,7 +434,6 @@ func BuildPiModelsJSON(cfg *config.CoordinatorConfig, opts PiOptions) ([]byte, e
 		apiKey = "${TARMAC_API_KEY}"
 	}
 
-	catalog := BuildCatalog(cfg)
 	models := make([]piModel, 0, len(catalog))
 	for _, e := range catalog {
 		if !e.HasSurface(SurfacePi) {
@@ -456,7 +493,12 @@ func normalizeOpenAIBaseURL(raw string) string {
 
 // BuildT3CustomModels returns the ordered model IDs for T3's localClaude picker.
 func BuildT3CustomModels(cfg *config.CoordinatorConfig) []string {
-	catalog := BuildCatalog(cfg)
+	return BuildT3CustomModelsFromCatalog(BuildCatalog(cfg))
+}
+
+// BuildT3CustomModelsFromCatalog returns the ordered model IDs for T3's picker
+// from pre-resolved catalog entries.
+func BuildT3CustomModelsFromCatalog(catalog []CatalogEntry) []string {
 	out := make([]string, 0, len(catalog))
 	for _, e := range catalog {
 		if e.HasSurface(SurfaceT3) {
@@ -520,7 +562,11 @@ type ClaudeManifest struct {
 
 // BuildClaudeManifest builds the Claude Code allowlist and per-model window map.
 func BuildClaudeManifest(cfg *config.CoordinatorConfig) ClaudeManifest {
-	catalog := BuildCatalog(cfg)
+	return BuildClaudeManifestFromCatalog(BuildCatalog(cfg))
+}
+
+// BuildClaudeManifestFromCatalog builds a ClaudeManifest from pre-resolved entries.
+func BuildClaudeManifestFromCatalog(catalog []CatalogEntry) ClaudeManifest {
 	m := ClaudeManifest{
 		AllowedModels: make([]string, 0, len(catalog)),
 		Models:        make(map[string]ClaudeModelEntry, len(catalog)),
@@ -543,6 +589,34 @@ func BuildClaudeManifest(cfg *config.CoordinatorConfig) ClaudeManifest {
 		}
 	}
 	return m
+}
+
+// ClientCatalog is the backwards-compatible response payload served by
+// GET /v1/tarmac/catalog. Top-level allowed_models and models preserve the
+// ClaudeManifest contract while entries, client_defaults, and inventory support
+// multi-surface client synchronization (Pi, T3, AGENTS.md, and Claude Code).
+type ClientCatalog struct {
+	CatalogVersion int                         `json:"catalog_version"`
+	AllowedModels  []string                    `json:"allowed_models"`
+	Models         map[string]ClaudeModelEntry `json:"models"`
+	Entries        []CatalogEntry              `json:"entries"`
+	ClientDefaults *types.ClientConfig         `json:"client_defaults,omitempty"`
+	Inventory      *Inventory                  `json:"inventory,omitempty"`
+}
+
+// BuildClientCatalog constructs a ClientCatalog from already-filtered catalog
+// entries, optional fleet client defaults, and optional node recipes.
+func BuildClientCatalog(entries []CatalogEntry, defaults *types.ClientConfig, byNode map[string]map[string]types.RecipeSpec) ClientCatalog {
+	claude := BuildClaudeManifestFromCatalog(entries)
+	inv := BuildInventoryFromCatalog(entries, byNode)
+	return ClientCatalog{
+		CatalogVersion: ClientCatalogVersion,
+		AllowedModels:  claude.AllowedModels,
+		Models:         claude.Models,
+		Entries:        entries,
+		ClientDefaults: defaults,
+		Inventory:      &inv,
+	}
 }
 
 // FormatClaudeEnv formats POSIX shell export/unset lines for a single model.
@@ -609,7 +683,12 @@ type Inventory struct {
 // BuildInventory merges coordinator models/aliases with per-node recipes into a
 // single machine-readable inventory suitable for monitors and fleet docs.
 func BuildInventory(cfg *config.CoordinatorConfig, byNode map[string]map[string]types.RecipeSpec) Inventory {
-	catalog := BuildCatalog(cfg)
+	return BuildInventoryFromCatalog(BuildCatalog(cfg), byNode)
+}
+
+// BuildInventoryFromCatalog builds an Inventory from pre-resolved catalog entries
+// and per-node recipes.
+func BuildInventoryFromCatalog(catalog []CatalogEntry, byNode map[string]map[string]types.RecipeSpec) Inventory {
 	inv := Inventory{
 		Models:        catalog,
 		Recipes:       make([]InventoryRecipe, 0),
@@ -787,6 +866,208 @@ func formatTokens(n int) string {
 
 func escapePipe(s string) string {
 	return strings.ReplaceAll(s, "|", "\\|")
+}
+
+// PiManagedKeys records which provider-prefixed keys in settings.json were last
+// managed from the fleet catalog so removing a fleet default cleans it cleanly
+// without touching manual per-machine overrides.
+type PiManagedKeys struct {
+	ThinkingKeys   []string `json:"thinking_keys,omitempty"`
+	CompactionKeys []string `json:"compaction_keys,omitempty"`
+}
+
+// PiSettingsOptions controls how MergePiSettings updates a Pi settings.json file.
+type PiSettingsOptions struct {
+	Provider          string        // default "localai"
+	AllowDefaultModel bool          // true for dedicated local dirs (e.g. ~/.pi-local), false for personal ~/.pi/agent
+	ForceDefaultModel bool          // false = repair-only (set defaultModel only when unset or retired)
+	PreviouslyManaged PiManagedKeys // keys managed on the previous sync run
+}
+
+// MergePiSettings merges per-model thinking and compaction defaults (and repair-only
+// defaultModel when allowed) into an existing Pi settings.json while preserving
+// unrelated providers, packages, themes, and hand-edited preferences.
+func MergePiSettings(existing []byte, catalog []CatalogEntry, defaults *types.PiClientDefaults, opts PiSettingsOptions) ([]byte, PiManagedKeys, error) {
+	provider := strings.TrimSpace(opts.Provider)
+	if provider == "" {
+		provider = "localai"
+	}
+	prefix := provider + "/"
+
+	root := make(map[string]any)
+	if len(bytes.TrimSpace(existing)) > 0 {
+		if err := json.Unmarshal(existing, &root); err != nil {
+			return nil, PiManagedKeys{}, fmt.Errorf("parse existing Pi settings.json: %w", err)
+		}
+	}
+
+	activePi := make(map[string]bool, len(catalog))
+	desiredThinking := make(map[string]string)
+	desiredCompaction := make(map[string]int)
+	for _, e := range catalog {
+		if !e.HasSurface(SurfacePi) {
+			continue
+		}
+		activePi[e.ID] = true
+		fullID := prefix + e.ID
+		if e.DefaultThinkingLevel != "" {
+			desiredThinking[fullID] = e.DefaultThinkingLevel
+		}
+		if e.CompactionReserveTokens > 0 {
+			desiredCompaction[fullID] = e.CompactionReserveTokens
+		}
+	}
+
+	// 1. Repair-only defaultProvider / defaultModel (never touches unrelated providers or personal ~/.pi/agent).
+	if opts.AllowDefaultModel && defaults != nil && defaults.DefaultModel != "" && activePi[defaults.DefaultModel] {
+		curProv, _ := root["defaultProvider"].(string)
+		curModel, _ := root["defaultModel"].(string)
+		switch {
+		case curProv == "" && curModel == "":
+			root["defaultProvider"] = provider
+			root["defaultModel"] = defaults.DefaultModel
+		case curProv == "" || curProv == provider:
+			if opts.ForceDefaultModel || curModel == "" || !activePi[curModel] {
+				root["defaultProvider"] = provider
+				root["defaultModel"] = defaults.DefaultModel
+			}
+		}
+	}
+
+	// 2. modelThinkingLevels: manage <provider>/* keys declared in catalog and prune retired <provider>/* keys.
+	prevThinking := make(map[string]bool, len(opts.PreviouslyManaged.ThinkingKeys))
+	for _, k := range opts.PreviouslyManaged.ThinkingKeys {
+		prevThinking[k] = true
+	}
+	thinkingRaw, hasThinking := root["modelThinkingLevels"].(map[string]any)
+	thinking := make(map[string]any, len(thinkingRaw)+len(desiredThinking))
+	for k, v := range thinkingRaw {
+		if strings.HasPrefix(k, prefix) {
+			modelID := strings.TrimPrefix(k, prefix)
+			if !activePi[modelID] {
+				continue // prune retired model
+			}
+			if prevThinking[k] && desiredThinking[k] == "" {
+				continue // previously fleet-managed default removed
+			}
+		}
+		thinking[k] = v
+	}
+	managedThinking := make([]string, 0, len(desiredThinking))
+	for k, v := range desiredThinking {
+		thinking[k] = v
+		managedThinking = append(managedThinking, k)
+	}
+	sort.Strings(managedThinking)
+	if len(thinking) > 0 {
+		root["modelThinkingLevels"] = thinking
+	} else if hasThinking {
+		delete(root, "modelThinkingLevels")
+	}
+
+	// 3. compaction.modelOverrides: manage <provider>/*.reserveTokens and prune retired <provider>/* keys.
+	prevCompaction := make(map[string]bool, len(opts.PreviouslyManaged.CompactionKeys))
+	for _, k := range opts.PreviouslyManaged.CompactionKeys {
+		prevCompaction[k] = true
+	}
+	compactionRaw, hasCompaction := root["compaction"].(map[string]any)
+	var overridesRaw map[string]any
+	hasOverrides := false
+	if hasCompaction {
+		overridesRaw, hasOverrides = compactionRaw["modelOverrides"].(map[string]any)
+	}
+	overrides := make(map[string]any, len(overridesRaw)+len(desiredCompaction))
+	for k, v := range overridesRaw {
+		if strings.HasPrefix(k, prefix) {
+			modelID := strings.TrimPrefix(k, prefix)
+			if !activePi[modelID] {
+				continue // prune retired model
+			}
+			if prevCompaction[k] && desiredCompaction[k] == 0 {
+				// Remove only reserveTokens if other custom keys exist on this override object.
+				if m, ok := v.(map[string]any); ok {
+					cp := cloneAnyMap(m)
+					delete(cp, "reserveTokens")
+					if len(cp) > 0 {
+						overrides[k] = cp
+					}
+				}
+				continue
+			}
+		}
+		overrides[k] = v
+	}
+	managedCompaction := make([]string, 0, len(desiredCompaction))
+	for k, reserve := range desiredCompaction {
+		entry := make(map[string]any)
+		if cur, ok := overrides[k].(map[string]any); ok {
+			entry = cloneAnyMap(cur)
+		}
+		entry["reserveTokens"] = reserve
+		overrides[k] = entry
+		managedCompaction = append(managedCompaction, k)
+	}
+	sort.Strings(managedCompaction)
+	if len(overrides) > 0 {
+		comp := make(map[string]any)
+		if hasCompaction {
+			comp = cloneAnyMap(compactionRaw)
+		}
+		comp["modelOverrides"] = overrides
+		root["compaction"] = comp
+	} else if hasCompaction && hasOverrides {
+		comp := cloneAnyMap(compactionRaw)
+		delete(comp, "modelOverrides")
+		if len(comp) == 0 {
+			delete(root, "compaction")
+		} else {
+			root["compaction"] = comp
+		}
+	}
+
+	out, err := marshalPrettyJSON(root)
+	if err != nil {
+		return nil, PiManagedKeys{}, err
+	}
+	return out, PiManagedKeys{
+		ThinkingKeys:   managedThinking,
+		CompactionKeys: managedCompaction,
+	}, nil
+}
+
+// MergeAgentsMarkdown replaces only the marker-delimited TARMAC-FLEET-INVENTORY
+// block inside existing AGENTS.md content, preserving all surrounding rules and
+// any external managed blocks (such as KB-MANAGED).
+// When existing does not contain the markers and createIfNoMarkers is false,
+// it returns existing unchanged with skipped=true.
+func MergeAgentsMarkdown(existing, inventoryMD string, createIfNoMarkers bool) (merged string, changed bool, skipped bool) {
+	block := fmt.Sprintf("%s\n_Auto-generated from Tarmac catalog; do not edit inside markers._\n\n%s\n%s",
+		AgentsInventoryBegin, strings.TrimSpace(inventoryMD), AgentsInventoryEnd)
+
+	start := strings.Index(existing, AgentsInventoryBegin)
+	end := strings.Index(existing, AgentsInventoryEnd)
+	if start != -1 && end != -1 && end > start {
+		afterEnd := end + len(AgentsInventoryEnd)
+		next := existing[:start] + block + existing[afterEnd:]
+		return next, next != existing, false
+	}
+	if !createIfNoMarkers {
+		return existing, false, true
+	}
+	if strings.TrimSpace(existing) == "" {
+		next := "# Fleet Inventory\n\n" + block + "\n"
+		return next, next != existing, false
+	}
+	next := strings.TrimRight(existing, "\r\n \t") + "\n\n## Auto-Synced Fleet Inventory\n\n" + block + "\n"
+	return next, next != existing, false
+}
+
+// EstimateTokens estimates token count using ceil(runes / 3.6) to match kb render budgets.
+func EstimateTokens(text string) int {
+	if text == "" {
+		return 0
+	}
+	return int(math.Ceil(float64(utf8.RuneCountInString(text)) / 3.6))
 }
 
 // MarshalJSONIndent serializes v with 2-space indentation, HTML escaping disabled,

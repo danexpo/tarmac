@@ -572,13 +572,17 @@ func (h *Handler) forwardRequest(
 	// On non-streaming responses without engine timings, prefill & decode cannot be separated from wall-clock;
 	// leave both 0 so EWMA relies on engine /metrics telemetry instead of Write() microseconds.
 
+	failed := resp.StatusCode >= 500 || usage.StreamError
+	if failed && r.Context().Err() == nil {
+		h.Engine.RecordFailure(plan.TargetNodeID, plan.TargetInstanceID, defaultQuarantineTime, false)
+	}
 	obs := scheduler.CompletionObs{
 		ActualPromptTokens: usage.PromptTokens,
 		ReusedTokens:       usage.ReusedTokens,
 		ActualOutputTokens: usage.CompletionTokens,
 		PrefillMS:          prefillMS,
 		DecodeMS:           decodeMS,
-		Failed:             resp.StatusCode >= 500,
+		Failed:             failed,
 	}
 	h.Engine.Complete(req.ID, obs)
 

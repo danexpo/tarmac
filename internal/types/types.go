@@ -138,16 +138,28 @@ type Envelope struct {
 // inventory exports) that cannot be derived purely from guaranteed envelopes.
 // Every field is optional; omitted fields fall back to automatic derivation.
 type ClientHints struct {
-	Reasoning          *bool              `yaml:"reasoning,omitempty" json:"reasoning,omitempty"`
-	MaxOutputTokens    int                `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
-	AutoCompactWindow  int                `yaml:"auto_compact_window,omitempty" json:"auto_compact_window,omitempty"`
-	ThinkingFormat     string             `yaml:"thinking_format,omitempty" json:"thinking_format,omitempty"`
-	ChatTemplateKwargs map[string]any     `yaml:"chat_template_kwargs,omitempty" json:"chat_template_kwargs,omitempty"`
-	ThinkingLevelMap   map[string]*string `yaml:"thinking_level_map,omitempty" json:"thinking_level_map,omitempty"`
-	HaikuModel         string             `yaml:"haiku_model,omitempty" json:"haiku_model,omitempty"`
-	Order              int                `yaml:"order,omitempty" json:"order,omitempty"`
-	Surfaces           []string           `yaml:"surfaces,omitempty" json:"surfaces,omitempty"`
-	Note               string             `yaml:"note,omitempty" json:"note,omitempty"`
+	Reasoning               *bool              `yaml:"reasoning,omitempty" json:"reasoning,omitempty"`
+	MaxOutputTokens         int                `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+	AutoCompactWindow       int                `yaml:"auto_compact_window,omitempty" json:"auto_compact_window,omitempty"`
+	ThinkingFormat          string             `yaml:"thinking_format,omitempty" json:"thinking_format,omitempty"`
+	ChatTemplateKwargs      map[string]any     `yaml:"chat_template_kwargs,omitempty" json:"chat_template_kwargs,omitempty"`
+	ThinkingLevelMap        map[string]*string `yaml:"thinking_level_map,omitempty" json:"thinking_level_map,omitempty"`
+	DefaultThinkingLevel    string             `yaml:"default_thinking_level,omitempty" json:"default_thinking_level,omitempty"`
+	CompactionReserveTokens int                `yaml:"compaction_reserve_tokens,omitempty" json:"compaction_reserve_tokens,omitempty"`
+	HaikuModel              string             `yaml:"haiku_model,omitempty" json:"haiku_model,omitempty"`
+	Order                   int                `yaml:"order,omitempty" json:"order,omitempty"`
+	Surfaces                []string           `yaml:"surfaces,omitempty" json:"surfaces,omitempty"`
+	Note                    string             `yaml:"note,omitempty" json:"note,omitempty"`
+}
+
+// PiClientDefaults holds optional fleet-level default preferences for Pi clients.
+type PiClientDefaults struct {
+	DefaultModel string `yaml:"default_model,omitempty" json:"default_model,omitempty"`
+}
+
+// ClientConfig holds optional fleet-level defaults exported to synced clients.
+type ClientConfig struct {
+	Pi *PiClientDefaults `yaml:"pi,omitempty" json:"pi,omitempty"`
 }
 
 // AliasSpec maps a backwards-compatible or specialized model ID onto a logical model.
