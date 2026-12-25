@@ -359,6 +359,77 @@ func TestPrefixHashesAcrossTurns(t *testing.T) {
 	}
 }
 
+func TestAnthropicBillingHeaderNormalization(t *testing.T) {
+	// Block-array Anthropic system prompt with changing cch= fingerprint.
+	makeAnthropic := func(cch string) map[string]any {
+		return map[string]any{
+			"model": "qwen4",
+			"system": []any{
+				map[string]any{"type": "text", "text": fmt.Sprintf("x-anthropic-billing-header: cc_version=2.1.101.e51; cc_entrypoint=cli; cch=%s;", cch)},
+				map[string]any{"type": "text", "text": "You are Claude Code."},
+			},
+			"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+		}
+	}
+	r1 := extract(t, types.ProtocolAnthropicMessages, nil, makeAnthropic("a5145"))
+	r2 := extract(t, types.ProtocolAnthropicMessages, nil, makeAnthropic("9f2b1"))
+	if strings.Join(r1.PrefixHashes, ",") != strings.Join(r2.PrefixHashes, ",") {
+		t.Errorf("changing cch= in Anthropic system blocks broke prefix hashes: %v vs %v", r1.PrefixHashes, r2.PrefixHashes)
+	}
+	if r1.SessionKey != r2.SessionKey {
+		t.Errorf("changing cch= broke fallback session key: %q vs %q", r1.SessionKey, r2.SessionKey)
+	}
+
+	// Single-string Anthropic system prompt with inline billing header prefix.
+	s1 := extract(t, types.ProtocolAnthropicMessages, nil, map[string]any{
+		"model":    "qwen4",
+		"system":   "x-anthropic-billing-header: cc_version=2.1.101.e51; cc_entrypoint=cli; cch=12345;You are Claude Code.",
+		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+	})
+	s2 := extract(t, types.ProtocolAnthropicMessages, nil, map[string]any{
+		"model":    "qwen4",
+		"system":   "x-anthropic-billing-header: cc_version=2.1.101.e51; cc_entrypoint=cli; cch=abcde;You are Claude Code.",
+		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+	})
+	if strings.Join(s1.PrefixHashes, ",") != strings.Join(s2.PrefixHashes, ",") {
+		t.Errorf("changing cch= in string system prompt broke prefix hashes")
+	}
+
+	// OpenAI chat system message carrying a translated billing header.
+	oa1 := extract(t, types.ProtocolOpenAIChat, nil, map[string]any{
+		"model": "qwen4",
+		"messages": []any{
+			map[string]any{"role": "system", "content": "x-anthropic-billing-header: cc_version=2.1.101.e51; cch=11111;\nYou are Claude Code."},
+			map[string]any{"role": "user", "content": "hello"},
+		},
+	})
+	oa2 := extract(t, types.ProtocolOpenAIChat, nil, map[string]any{
+		"model": "qwen4",
+		"messages": []any{
+			map[string]any{"role": "system", "content": "x-anthropic-billing-header: cc_version=2.1.101.e51; cch=22222;\nYou are Claude Code."},
+			map[string]any{"role": "user", "content": "hello"},
+		},
+	})
+	if strings.Join(oa1.PrefixHashes, ",") != strings.Join(oa2.PrefixHashes, ",") {
+		t.Errorf("changing cch= in OpenAI system message broke prefix hashes")
+	}
+
+	// Non-billing system text mentioning cch= must NOT be normalized.
+	p1 := extract(t, types.ProtocolAnthropicMessages, nil, map[string]any{
+		"model":    "qwen4",
+		"system":   "debug cch=11111; end",
+		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+	})
+	p2 := extract(t, types.ProtocolAnthropicMessages, nil, map[string]any{
+		"model":    "qwen4",
+		"system":   "debug cch=22222; end",
+		"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+	})
+	if p1.PrefixHashes[1] == p2.PrefixHashes[1] {
+		t.Error("ordinary system text containing cch= was unexpectedly normalized")
+	}
+}
+
 func TestSessionKeySourcesAndNamespacing(t *testing.T) {
 	body := mustJSON(t, claudeTurn(1, true))
 	get := func(key string, sec []byte, h http.Header, b []byte) *types.Request {

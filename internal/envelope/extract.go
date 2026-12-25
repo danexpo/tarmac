@@ -158,7 +158,7 @@ func ExtractWithMeasurement(protocol types.ProtocolKind, headers http.Header, bo
 			return nil, m, err
 		}
 	case types.ProtocolAnthropicMessages, types.ProtocolAnthropicCountTokens:
-		system = normalizeContent(root["system"])
+		system = normalizeSystemBlocks(root["system"])
 		if msgs, err = requireArray(root, "messages"); err != nil {
 			return nil, m, err
 		}
@@ -217,7 +217,11 @@ func ExtractWithMeasurement(protocol types.ProtocolKind, headers http.Header, bo
 				for k, v := range mm {
 					cp[k] = v
 				}
-				cp["content"] = normalizeContent(c)
+				if role, _ := mm["role"].(string); role == "system" {
+					cp["content"] = normalizeSystemBlocks(c)
+				} else {
+					cp["content"] = normalizeContent(c)
+				}
 				seg = cp
 			}
 		}
@@ -287,6 +291,75 @@ func normalizeContent(v any) any {
 		return []any{map[string]any{"type": "text", "text": s}}
 	}
 	return v
+}
+
+const anthropicBillingHeaderPrefix = "x-anthropic-billing-header:"
+
+// normalizeAnthropicBillingHeader masks the per-request cch=<hex> fingerprint
+// inside a Claude Code billing header line so prefix hashes stay stable across
+// turns and subagents, matching llama.cpp's server-side normalization.
+func normalizeAnthropicBillingHeader(s string) string {
+	if !strings.HasPrefix(s, anthropicBillingHeaderPrefix) {
+		return s
+	}
+	lineEnd := strings.IndexAny(s, "\r\n")
+	if lineEnd < 0 {
+		lineEnd = len(s)
+	}
+	idx := strings.Index(s[len(anthropicBillingHeaderPrefix):lineEnd], "cch=")
+	if idx < 0 {
+		return s
+	}
+	valStart := len(anthropicBillingHeaderPrefix) + idx + len("cch=")
+	valEnd := valStart
+	for valEnd < lineEnd && s[valEnd] != ';' && s[valEnd] != ' ' && s[valEnd] != '\t' {
+		valEnd++
+	}
+	if valEnd == valStart {
+		return s
+	}
+	return s[:valStart] + "00000" + s[valEnd:]
+}
+
+// normalizeSystemBlocks normalizes string/block system content and masks any
+// volatile Anthropic billing header cch= fingerprint in text blocks.
+func normalizeSystemBlocks(v any) any {
+	blocks, ok := normalizeContent(v).([]any)
+	if !ok {
+		return v
+	}
+	var out []any
+	for i, item := range blocks {
+		mm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if typ, _ := mm["type"].(string); typ != "text" {
+			continue
+		}
+		txt, ok := mm["text"].(string)
+		if !ok {
+			continue
+		}
+		norm := normalizeAnthropicBillingHeader(txt)
+		if norm == txt {
+			continue
+		}
+		if out == nil {
+			out = make([]any, len(blocks))
+			copy(out, blocks)
+		}
+		cp := make(map[string]any, len(mm))
+		for k, val := range mm {
+			cp[k] = val
+		}
+		cp["text"] = norm
+		out[i] = cp
+	}
+	if out != nil {
+		return out
+	}
+	return blocks
 }
 
 func maxTokens(root map[string]any) (int, error) {
