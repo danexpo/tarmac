@@ -169,7 +169,44 @@ func (e *Engine) UnloadInstance(nodeID, instID string) error {
 		delete(nd.instances, instID)
 		e.bumpDesiredLocked(nodeID)
 	}
+	e.keepWarmHold[warmupKey(nodeID, inst.Recipe)] = true
 	return nil
+}
+
+func (e *Engine) clearKeepWarmHoldForModelLocked(model, nodeID, recipe string) {
+	if nodeID != "" && recipe != "" {
+		delete(e.keepWarmHold, warmupKey(nodeID, recipe))
+	}
+	if model == "" {
+		return
+	}
+	for nID, n := range e.state.Nodes {
+		for recName, rec := range n.AvailableRecipes {
+			if rec.Model == model {
+				delete(e.keepWarmHold, warmupKey(nID, recName))
+			}
+		}
+	}
+}
+
+func (e *Engine) resetKeepWarmBackoffLocked(nodeID, recipe string) {
+	key := warmupKey(nodeID, recipe)
+	delete(e.keepWarmFails, key)
+	delete(e.keepWarmRetryAt, key)
+}
+
+func (e *Engine) recordKeepWarmFailureLocked(nodeID, recipe string, now time.Time) {
+	key := warmupKey(nodeID, recipe)
+	fails := e.keepWarmFails[key] + 1
+	e.keepWarmFails[key] = fails
+	backoff := 30 * time.Second
+	for i := 1; i < fails && backoff < 15*time.Minute; i++ {
+		backoff *= 2
+	}
+	if backoff > 15*time.Minute {
+		backoff = 15 * time.Minute
+	}
+	e.keepWarmRetryAt[key] = now.Add(backoff)
 }
 
 func (e *Engine) desiredSnapshotLocked(nodeID string) types.DesiredState {
@@ -348,6 +385,7 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 			if obsStatus == types.InstanceReady {
 				inst.LastError = ""
 				delete(node.StartFailures, obs.Recipe)
+				e.resetKeepWarmBackoffLocked(hb.NodeID, obs.Recipe)
 				anyBecameReady = true
 			}
 		} else {
@@ -359,6 +397,7 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 			if obsStatus == types.InstanceReady {
 				inst.LastError = ""
 				delete(node.StartFailures, obs.Recipe)
+				e.resetKeepWarmBackoffLocked(hb.NodeID, obs.Recipe)
 			} else if obs.LastError != "" {
 				inst.LastError = obs.LastError
 			}
@@ -407,6 +446,7 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 				FailedAt: now,
 				Until:    now.Add(failCooldown),
 			}
+			e.recordKeepWarmFailureLocked(hb.NodeID, obs.Recipe, now)
 			anyFailed = true
 		}
 
@@ -823,7 +863,9 @@ func (e *Engine) ReapIdle(globalIdleTTLS float64) (reaped []string) {
 			}
 
 			ttlS := globalIdleTTLS
-			if inst.SpeculativeUnused && e.policy.WarmupUnusedTTLS > 0 {
+			if hasRecipe && recipe.Lifecycle.TTLS != nil && *recipe.Lifecycle.TTLS == 0 {
+				ttlS = 0 // pinned (ttl_s: 0) never idle-reaps, even if warmed speculatively
+			} else if inst.SpeculativeUnused && e.policy.WarmupUnusedTTLS > 0 {
 				ttlS = e.policy.WarmupUnusedTTLS
 			} else if hasRecipe && recipe.Lifecycle.TTLS != nil {
 				ttlS = float64(*recipe.Lifecycle.TTLS)
@@ -853,6 +895,112 @@ func (e *Engine) ReapIdle(globalIdleTTLS float64) (reaped []string) {
 	}
 	sort.Strings(reaped)
 	return reaped
+}
+
+// ReconcileKeepWarm proactively starts recipes marked lifecycle.keep_warm: true on
+// healthy, adopted nodes whenever completely free capacity is available (zero evictions,
+// no overlapping leases/reservations/foreign-busy GPUs), respecting manual-unload holds
+// and exponential failure backoff.
+func (e *Engine) ReconcileKeepWarm() []types.WarmupPlan {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.tickNowLocked()
+	now := e.state.Now
+
+	nodeIDs := make([]string, 0, len(e.state.Nodes))
+	for id := range e.state.Nodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Strings(nodeIDs)
+
+	var started []types.WarmupPlan
+	for _, nodeID := range nodeIDs {
+		node := e.state.Nodes[nodeID]
+		if node == nil || node.Health != types.NodeHealthy {
+			continue
+		}
+		nd := e.desired[nodeID]
+		if nd == nil || !nd.adopted {
+			continue // wait until initial agent heartbeat adopts any already-running instances
+		}
+
+		recipeNames := make([]string, 0, len(node.AvailableRecipes))
+		for name, rec := range node.AvailableRecipes {
+			if rec.Lifecycle.KeepWarm && rec.Lifecycle.Driver != "external" {
+				recipeNames = append(recipeNames, name)
+			}
+		}
+		sort.Strings(recipeNames)
+
+		for _, recName := range recipeNames {
+			key := warmupKey(nodeID, recName)
+			if e.keepWarmHold[key] {
+				continue
+			}
+			if retryAt, ok := e.keepWarmRetryAt[key]; ok && now.Before(retryAt) {
+				continue
+			}
+			if sf, failed := node.StartFailures[recName]; failed && now.Before(sf.Until) {
+				continue
+			}
+
+			alreadyActive := false
+			for _, di := range nd.instances {
+				if di.Recipe == recName {
+					alreadyActive = true
+					break
+				}
+			}
+			if !alreadyActive {
+				for _, inst := range node.Instances {
+					if inst.Recipe == recName && inst.Status != types.InstanceFailed {
+						alreadyActive = true
+						break
+					}
+				}
+			}
+			if !alreadyActive {
+				for _, res := range node.PendingReservations {
+					if res.Recipe == recName {
+						alreadyActive = true
+						break
+					}
+				}
+			}
+			if alreadyActive {
+				continue
+			}
+
+			rec := node.AvailableRecipes[recName]
+			pl := findColdPlacement(node, rec, now, e.policy)
+			if !pl.OK || len(pl.EvictVictims) > 0 {
+				continue // strictly free capacity only; never evict
+			}
+
+			if node.PendingReservations == nil {
+				node.PendingReservations = make(map[string]*types.Reservation)
+			}
+			e.nextResSeq++
+			resID := fmt.Sprintf("keepwarm_%d", e.nextResSeq)
+			node.PendingReservations[resID] = &types.Reservation{
+				ID:          resID,
+				NodeID:      nodeID,
+				Recipe:      recName,
+				GPUs:        append([]string(nil), pl.AssignedGPUs...),
+				RAMGB:       rec.Requires.RAMGB,
+				Speculative: false,
+				CreatedAt:   now,
+			}
+			e.addDesiredInstanceLocked(nodeID, recName, pl.AssignedGPUs, rec.Requires.RAMGB, false)
+			started = append(started, types.WarmupPlan{
+				NodeID:       nodeID,
+				Recipe:       recName,
+				AssignedGPUs: append([]string(nil), pl.AssignedGPUs...),
+				RAMGB:        rec.Requires.RAMGB,
+			})
+		}
+	}
+	return started
 }
 
 // SweepStaleAgents transitions silent agent-managed nodes through healthy -> suspect -> offline.

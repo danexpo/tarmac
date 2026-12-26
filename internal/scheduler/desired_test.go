@@ -131,9 +131,14 @@ func TestReapIdleRespectsPinnedAndWarmupUnusedTTL(t *testing.T) {
 		},
 	})
 
+	// Also mark the pinned instance as SpeculativeUnused: ttl_s == 0 must STILL prevent reaping.
+	eng.mu.Lock()
+	st.Nodes["node-cuda"].Instances["inst_v100"].SpeculativeUnused = true
+	eng.mu.Unlock()
+
 	reaped := eng.ReapIdle(1800)
 	if len(reaped) != 1 || reaped[0] != "node-rocm/qwen4-pc-fnfl" {
-		t.Fatalf("expected only non-pinned PC instance reaped, got %v", reaped)
+		t.Fatalf("expected only non-pinned PC instance reaped (pinned ttl_s=0 survives even if SpeculativeUnused), got %v", reaped)
 	}
 }
 
@@ -429,5 +434,145 @@ func TestColdStartFailureFailsOverToHealthyNode(t *testing.T) {
 	otherDesired := eng.DesiredState(otherNode)
 	if len(otherDesired.Instances) != 1 {
 		t.Fatalf("expected automatic failover start on %s, got %+v", otherNode, otherDesired.Instances)
+	}
+}
+
+func TestEvictionCostPinnedKeepsReloadUndecayed(t *testing.T) {
+	now := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	pol := DefaultPolicy()
+	pinnedTTL := 0
+	rec := st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"]
+	rec.Priors.ColdLoadS = 72
+	rec.Lifecycle.TTLS = &pinnedTTL
+	st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"] = rec
+
+	inst := &types.InstanceState{
+		ID:       "inst_pinned",
+		NodeID:   "node-cuda",
+		Recipe:   "qwen4-v100-fnfl",
+		Model:    "qwen4",
+		Status:   types.InstanceReady,
+		IdleFor:  45 * time.Minute,
+		LastUsed: now.Add(-45 * time.Minute),
+	}
+	cost := evictCostForInstance(st.Nodes["node-cuda"], inst, now, pol)
+	if cost < 71.9 {
+		t.Fatalf("expected pinned ttl_s=0 recipe to keep cold_load_s=72 undecayed after 45m idle, got %.2f", cost)
+	}
+}
+
+func TestColdFallbackTriggersSpeculativeWarmupOnDifferentNode(t *testing.T) {
+	now := time.Date(2026, 12, 26, 14, 5, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	// Make V100 higher quality (rank 0) with slow cold load (72s), and PC fallback (rank 1) with fast cold load (10s).
+	rV100 := st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"]
+	rV100.Priors.ColdLoadS = 72
+	st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"] = rV100
+	rPC := st.Nodes["node-rocm"].AvailableRecipes["qwen4-pc-fnfl"]
+	rPC.Priors.ColdLoadS = 10
+	st.Nodes["node-rocm"].AvailableRecipes["qwen4-pc-fnfl"] = rPC
+
+	eng := NewEngine(st, DefaultPolicy())
+	plan := eng.Submit(types.Request{
+		ID:              "req-cold-fb",
+		Arrival:         now,
+		RequestedModel:  "qwen4",
+		Priority:        types.PriorityInteractive,
+		EstPromptTokens: 2048,
+	})
+	if plan.Action != types.ActionStartAndRoute || plan.TargetNodeID != "node-rocm" {
+		t.Fatalf("expected cold start on faster PC fallback, got %s %s/%s", plan.Action, plan.TargetNodeID, plan.TargetRecipe)
+	}
+	if plan.SpeculativeWarmup == nil || plan.SpeculativeWarmup.NodeID != "node-cuda" || plan.SpeculativeWarmup.Recipe != "qwen4-v100-fnfl" {
+		t.Fatalf("expected parallel speculative warmup of node-cuda/qwen4-v100-fnfl, got %+v", plan.SpeculativeWarmup)
+	}
+	// Verify reservation was recorded on node-cuda.
+	ds := eng.DesiredState("node-cuda")
+	if len(ds.Instances) != 1 || ds.Instances[0].Recipe != "qwen4-v100-fnfl" {
+		t.Fatalf("expected node-cuda desired state to include speculative warmup, got %+v", ds.Instances)
+	}
+}
+
+func TestReconcileKeepWarmFreeCapacityHoldAndBackoff(t *testing.T) {
+	now := time.Date(2026, 12, 26, 14, 10, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	pinnedTTL := 0
+	rV100 := st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"]
+	rV100.Lifecycle.Driver = "systemd-scope"
+	rV100.Lifecycle.TTLS = &pinnedTTL
+	rV100.Lifecycle.KeepWarm = true
+	st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"] = rV100
+
+	eng := NewEngine(st, DefaultPolicy())
+
+	// Before first heartbeat (unadopted), ReconcileKeepWarm must do nothing.
+	if got := eng.ReconcileKeepWarm(); len(got) != 0 {
+		t.Fatalf("expected no keep_warm before node adoption, got %+v", got)
+	}
+
+	// Empty heartbeat adopts node-cuda with free GPUs -> ReconcileKeepWarm starts recipe.
+	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID:           "node-cuda",
+		Host:             st.Nodes["node-cuda"].Host,
+		GPUs:             st.Nodes["node-cuda"].GPUs,
+		AvailableRecipes: st.Nodes["node-cuda"].AvailableRecipes,
+	})
+	warmed := eng.ReconcileKeepWarm()
+	if len(warmed) != 1 || warmed[0].NodeID != "node-cuda" || warmed[0].Recipe != "qwen4-v100-fnfl" {
+		t.Fatalf("expected keep_warm start on free node-cuda, got %+v", warmed)
+	}
+
+	// Mark ready via heartbeat, then manually unload -> keep_warm hold prevents immediate reload.
+	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID:           "node-cuda",
+		Host:             st.Nodes["node-cuda"].Host,
+		GPUs:             st.Nodes["node-cuda"].GPUs,
+		AvailableRecipes: st.Nodes["node-cuda"].AvailableRecipes,
+		ObservedInstances: []types.ObservedInstance{
+			{
+				InstanceID: "inst_qwen4-v100-fnfl",
+				Recipe:     "qwen4-v100-fnfl",
+				Model:      "qwen4",
+				Status:     types.InstanceReady,
+				GPUs:       []string{"0000:01:00.0", "0000:02:00.0"},
+			},
+		},
+	})
+	if err := eng.UnloadInstance("node-cuda", "inst_qwen4-v100-fnfl"); err != nil {
+		t.Fatalf("UnloadInstance: %v", err)
+	}
+	if got := eng.ReconcileKeepWarm(); len(got) != 0 {
+		t.Fatalf("expected manual unload hold to suppress immediate keep_warm reload, got %+v", got)
+	}
+
+	// A real request clears the manual unload hold.
+	eng.Submit(types.Request{
+		ID:              "req-lift-hold",
+		Arrival:         now.Add(time.Minute),
+		RequestedModel:  "qwen4",
+		PinNode:         "node-cuda",
+		PinRecipe:       "qwen4-v100-fnfl",
+		EstPromptTokens: 1024,
+	})
+
+	// Simulate startup failure -> backoff suppresses immediate keep_warm retry.
+	eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+		NodeID:           "node-cuda",
+		Host:             st.Nodes["node-cuda"].Host,
+		GPUs:             st.Nodes["node-cuda"].GPUs,
+		AvailableRecipes: st.Nodes["node-cuda"].AvailableRecipes,
+		ObservedInstances: []types.ObservedInstance{
+			{
+				InstanceID: "inst_qwen4-v100-fnfl",
+				Recipe:     "qwen4-v100-fnfl",
+				Model:      "qwen4",
+				Status:     types.InstanceFailed,
+				LastError:  "oom",
+			},
+		},
+	})
+	if got := eng.ReconcileKeepWarm(); len(got) != 0 {
+		t.Fatalf("expected failure backoff to suppress keep_warm retry, got %+v", got)
 	}
 }

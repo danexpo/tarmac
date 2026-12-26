@@ -80,9 +80,12 @@ type Engine struct {
 	waiters      map[string]chan types.Plan
 	desired      map[string]*nodeDesired // keyed by nodeID
 	desiredWatch map[string]chan struct{}
-	leaseRestore map[string][]types.DesiredInstance // keyed by leaseID when RestorePrevious is set
-	agentManaged map[string]bool                    // nodes updated by an agent heartbeat
-	explainRing  []types.ExplainRecord
+	leaseRestore    map[string][]types.DesiredInstance // keyed by leaseID when RestorePrevious is set
+	agentManaged    map[string]bool                    // nodes updated by an agent heartbeat
+	keepWarmHold    map[string]bool                    // node/recipe held off keep_warm after manual UnloadInstance
+	keepWarmFails   map[string]int                     // consecutive start failures for keep_warm backoff
+	keepWarmRetryAt map[string]time.Time               // earliest next keep_warm retry per node/recipe
+	explainRing     []types.ExplainRecord
 	explainIndex map[string]types.ExplainRecord
 	explainCap   int
 	recentRing   []CompletedRequestSummary
@@ -111,9 +114,12 @@ func NewEngine(state *FleetState, pol Policy) *Engine {
 		waiters:      make(map[string]chan types.Plan),
 		desired:      make(map[string]*nodeDesired),
 		desiredWatch: make(map[string]chan struct{}),
-		leaseRestore: make(map[string][]types.DesiredInstance),
-		agentManaged: make(map[string]bool),
-		explainIndex: make(map[string]types.ExplainRecord),
+		leaseRestore:    make(map[string][]types.DesiredInstance),
+		agentManaged:    make(map[string]bool),
+		keepWarmHold:    make(map[string]bool),
+		keepWarmFails:   make(map[string]int),
+		keepWarmRetryAt: make(map[string]time.Time),
+		explainIndex:    make(map[string]types.ExplainRecord),
 		explainCap:   500,
 		sessions:     make(map[string]*sessionActivity),
 	}
@@ -196,6 +202,9 @@ func (e *Engine) submitLocked(req types.Request, enqueueIfQueued bool, holdItem 
 
 	case types.ActionStartAndRoute:
 		e.reserveStartLocked(plan)
+		if plan.SpeculativeWarmup != nil {
+			e.reserveWarmupLocked(plan.SpeculativeWarmup)
+		}
 		// Queue this request until MarkInstanceReady transitions the new instance to ready.
 		if enqueueIfQueued {
 			e.enqueueLocked(queuedReq{
@@ -356,6 +365,11 @@ func (e *Engine) reserveWarmSlotLocked(req types.Request, plan types.Plan) {
 	if node == nil {
 		return
 	}
+	modelName := ""
+	if rec, ok := node.AvailableRecipes[plan.TargetRecipe]; ok {
+		modelName = rec.Model
+	}
+	e.clearKeepWarmHoldForModelLocked(modelName, node.ID, plan.TargetRecipe)
 	inst := node.Instances[plan.TargetInstanceID]
 	if inst == nil {
 		return
@@ -395,6 +409,7 @@ func (e *Engine) reserveWarmSlotLocked(req types.Request, plan types.Plan) {
 	inst.LastUsed = e.state.Now
 	inst.IdleFor = 0
 	inst.SpeculativeUnused = false
+	e.clearKeepWarmHoldForModelLocked(inst.Model, node.ID, inst.Recipe)
 
 	e.active[req.ID] = &activeReq{
 		req:          req,
@@ -425,6 +440,11 @@ func (e *Engine) reserveStartLocked(plan types.Plan) {
 	if node == nil {
 		return
 	}
+	modelName := ""
+	if rec, ok := node.AvailableRecipes[plan.TargetRecipe]; ok {
+		modelName = rec.Model
+	}
+	e.clearKeepWarmHoldForModelLocked(modelName, node.ID, plan.TargetRecipe)
 	if node.PendingReservations == nil {
 		node.PendingReservations = make(map[string]*types.Reservation)
 	}
@@ -639,6 +659,7 @@ func (e *Engine) MarkInstanceReady(nodeID string, inst *types.InstanceState) []t
 	}
 	inst.SpeculativeUnused = wasSpeculative
 	node.Instances[inst.ID] = inst
+	e.resetKeepWarmBackoffLocked(nodeID, inst.Recipe)
 
 	return e.drainQueueLocked()
 }

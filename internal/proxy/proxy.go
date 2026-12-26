@@ -276,6 +276,14 @@ func (h *Handler) dispatch(
 					defer cancel()
 					_ = h.OnTriggerStart(ctx, nodeID, recipe)
 				}(plan.TargetNodeID, plan.TargetRecipe)
+				if plan.SpeculativeWarmup != nil {
+					wp := plan.SpeculativeWarmup
+					go func(nodeID, recipe string) {
+						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+						defer cancel()
+						_ = h.OnTriggerStart(ctx, nodeID, recipe)
+					}(wp.NodeID, wp.Recipe)
+				}
 			}
 			waitCtx := r.Context()
 			var cancelWait context.CancelFunc
