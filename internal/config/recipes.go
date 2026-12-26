@@ -131,7 +131,7 @@ func ValidateRecipe(r types.RecipeSpec) error {
 	if hasModel && c.Context <= 0 {
 		return wrap("capabilities.context must be > 0 for a model recipe")
 	}
-	if c.Context < 0 || c.MaxPoolContext < 0 || c.Slots < 0 || c.InteractiveReservedSlots < 0 {
+	if c.Context < 0 || c.MaxPoolContext < 0 || c.Slots < 0 || c.CacheSessions < 0 || c.InteractiveReservedSlots < 0 {
 		return wrap("capabilities values must be >= 0")
 	}
 	if c.InteractiveReservedSlots >= c.EffectiveSlots() && c.InteractiveReservedSlots > 0 {

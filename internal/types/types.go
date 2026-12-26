@@ -196,6 +196,7 @@ type RecipeCapabilities struct {
 	Vision                   bool   `yaml:"vision" json:"vision"`
 	Tools                    bool   `yaml:"tools" json:"tools"`
 	Slots                    int    `yaml:"slots" json:"slots"`
+	CacheSessions            int    `yaml:"cache_sessions,omitempty" json:"cache_sessions,omitempty"`
 	InteractiveReservedSlots int    `yaml:"interactive_reserved_slots,omitempty" json:"interactive_reserved_slots,omitempty"`
 	TemplateFingerprint      string `yaml:"template_fingerprint,omitempty" json:"template_fingerprint,omitempty"`
 }
@@ -205,6 +206,13 @@ func (c RecipeCapabilities) EffectiveSlots() int {
 		return 1
 	}
 	return c.Slots
+}
+
+func (c RecipeCapabilities) EffectiveCacheSessions() int {
+	if c.CacheSessions > 0 {
+		return c.CacheSessions
+	}
+	return c.EffectiveSlots()
 }
 
 func (c RecipeCapabilities) EffectiveMaxPoolContext() int {

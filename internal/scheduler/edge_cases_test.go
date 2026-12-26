@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -128,15 +129,88 @@ func TestExplainRingAndConcurrencyBucketedEWMA(t *testing.T) {
 	}
 
 	eng.Complete("req_exp", CompletionObs{
-		ActualPromptTokens: 5000, ReusedTokens: 0, ActualOutputTokens: 1000,
-		PrefillMS: 1000, DecodeMS: 3333, // ~5000 t/s prefill, ~300 t/s decode
+		ActualPromptTokens: 10000, ReusedTokens: 0, ActualOutputTokens: 1000,
+		PrefillMS: 2000, DecodeMS: 3333, // ~5000 t/s prefill, ~300 t/s decode
 	})
 	inst := st.Nodes["node-cuda"].Instances["inst_v100"]
 	if inst.Rates.DecodeTPS[1] < 250 || inst.Rates.PrefillTPS[1] < 4000 {
 		t.Fatalf("Expected bucket-1 EWMA updated, got %+v", inst.Rates)
 	}
-	if len(inst.SessionLRU) != 1 || inst.SessionLRU[0].CachedTokens != 6000 {
-		t.Fatalf("Expected session LRU updated with 6000 cached tokens, got %+v", inst.SessionLRU)
+	if len(inst.SessionLRU) != 1 || inst.SessionLRU[0].CachedTokens != 11000 {
+		t.Fatalf("Expected session LRU updated with 11000 cached tokens, got %+v", inst.SessionLRU)
+	}
+}
+
+func TestSmallPrefillAndHeartbeatDoNotPoisonEWMA(t *testing.T) {
+	now := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	st.Nodes["node-cuda"].Instances["inst_v100"] = &types.InstanceState{
+		ID: "inst_v100", NodeID: "node-cuda", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
+		Status: types.InstanceReady, AllocatedGPUs: []string{"0000:01:00.0", "0000:02:00.0"},
+		SlotsTotal: 2, LastUsed: now,
+	}
+	eng := NewEngine(st, DefaultPolicy())
+
+	// Small 1500-token follow-up read at slow 250 tok/s must NOT populate or poison PrefillTPS.
+	p := eng.Submit(types.Request{
+		ID: "req_small", Arrival: now, RequestedModel: "qwen4", Priority: types.PriorityInteractive,
+		SessionKey: "sess_1", EstPromptTokens: 20000,
+	})
+	if p.Action != types.ActionRoute {
+		t.Fatalf("expected route, got %s", p.Action)
+	}
+	eng.Complete("req_small", CompletionObs{
+		ActualPromptTokens: 20000, ReusedTokens: 18500, ActualOutputTokens: 200,
+		PrefillMS: 6000, DecodeMS: 2000,
+	})
+	inst := st.Nodes["node-cuda"].Instances["inst_v100"]
+	if v := inst.Rates.PrefillTPS[1]; v != 0 {
+		t.Fatalf("expected small 1500-token prefill to be ignored, got PrefillTPS[1]=%v", v)
+	}
+
+	// Telemetry heartbeat with noisy PrefillTPS=220 must also not poison PrefillTPS.
+	eng.SyncExternalInstance(ExternalSync{
+		NodeID: "node-cuda", InstanceID: "inst_v100", RecipeName: "qwen4-v100-fnfl",
+		Healthy: true, NodeHealth: types.NodeHealthy, SlotsTotal: 2,
+		DecodeTPS: 250, PrefillTPS: 220,
+	})
+	if v := inst.Rates.PrefillTPS[1]; v != 0 {
+		t.Fatalf("expected heartbeat PrefillTPS to be ignored, got PrefillTPS[1]=%v", v)
+	}
+}
+
+func TestCacheSessionsRetainsDiskParkedSessions(t *testing.T) {
+	now := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	rec := st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"]
+	rec.Capabilities.Slots = 1
+	rec.Capabilities.CacheSessions = 8
+	st.Nodes["node-cuda"].AvailableRecipes["qwen4-v100-fnfl"] = rec
+	st.Nodes["node-cuda"].Instances["inst_v100"] = &types.InstanceState{
+		ID: "inst_v100", NodeID: "node-cuda", Recipe: "qwen4-v100-fnfl", Model: "qwen4",
+		Status: types.InstanceReady, AllocatedGPUs: []string{"0000:01:00.0", "0000:02:00.0"},
+		SlotsTotal: 1, LastUsed: now,
+	}
+	eng := NewEngine(st, DefaultPolicy())
+
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("req_s%d", i)
+		sess := fmt.Sprintf("sess_%d", i)
+		p := eng.Submit(types.Request{
+			ID: id, Arrival: now.Add(time.Duration(i) * time.Second),
+			RequestedModel: "qwen4", Priority: types.PriorityInteractive,
+			SessionKey: sess, EstPromptTokens: 10000,
+		})
+		if p.Action != types.ActionRoute {
+			t.Fatalf("req %d: expected route, got %s", i, p.Action)
+		}
+		eng.Complete(id, CompletionObs{
+			ActualPromptTokens: 10000, ActualOutputTokens: 200, PrefillMS: 2000, DecodeMS: 1000,
+		})
+	}
+	inst := st.Nodes["node-cuda"].Instances["inst_v100"]
+	if len(inst.SessionLRU) != 5 {
+		t.Fatalf("expected 5 retained sessions with cache_sessions=8 on 1-slot recipe, got %d", len(inst.SessionLRU))
 	}
 }
 

@@ -544,9 +544,10 @@ func (e *Engine) updateMetricsLocked(node *types.NodeState, inst *types.Instance
 	}
 
 	newTokens := obs.ActualPromptTokens - obs.ReusedTokens
-	// Require a meaningful uncached prefill (>=512 new tokens, >=50ms) so tiny cached follow-up
-	// turns (dominated by fixed per-turn overhead) never poison the steady-state prefill EWMA.
-	if newTokens >= 512 && obs.PrefillMS >= 50 {
+	// Require a large uncached prefill (>=8192 new tokens, >=50ms) so short cached follow-up
+	// turns (dominated by fixed per-turn restore and chunk overhead) never drag down steady-state
+	// cold prefill speed and cause mis-routing onto slower nodes.
+	if newTokens >= 8192 && obs.PrefillMS >= 50 {
 		rate := float64(newTokens) / (obs.PrefillMS / 1000.0)
 		blendRate(inst.Rates.PrefillTPS, bucket, priorPrefill, rate, alpha)
 	}
@@ -560,19 +561,22 @@ func (e *Engine) updateMetricsLocked(node *types.NodeState, inst *types.Instance
 		e.state.SessionOutEWMA[req.SessionKey] = blendEWMA(e.state.SessionOutEWMA[req.SessionKey], float64(obs.ActualOutputTokens), alpha)
 	}
 
-	// Update per-instance session LRU sized by SlotsTotal.
+	// Update per-instance session LRU sized by recipe cache_sessions (or SlotsTotal when unset).
 	if req.SessionKey != "" {
 		cached := obs.ActualPromptTokens + obs.ActualOutputTokens
 		if cached <= 0 {
 			cached = req.EstPromptTokens
 		}
 		capSlots := inst.SlotsTotal
-		if capSlots <= 0 {
-			if r, ok := node.AvailableRecipes[inst.Recipe]; ok {
+		if r, ok := node.AvailableRecipes[inst.Recipe]; ok {
+			if capSlots <= 0 {
 				capSlots = r.Capabilities.EffectiveSlots()
-			} else {
-				capSlots = 1
 			}
+			if cs := r.Capabilities.EffectiveCacheSessions(); cs > capSlots {
+				capSlots = cs
+			}
+		} else if capSlots <= 0 {
+			capSlots = 1
 		}
 		upsertSessionLRU(inst, types.SessionCacheEntry{
 			SessionKey:   req.SessionKey,

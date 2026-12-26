@@ -369,9 +369,11 @@ func (e *Engine) SyncExternalInstance(sync ExternalSync) []types.Plan {
 		perSlotDecode := sync.DecodeTPS / float64(activeSlots)
 		blendRate(inst.Rates.DecodeTPS, bucket, priorDecode, perSlotDecode, teleAlpha)
 	}
-	if sync.PrefillTPS > 10 {
-		blendRate(inst.Rates.PrefillTPS, bucket, priorPrefill, sync.PrefillTPS, teleAlpha)
-	}
+	// Do not blend untagged heartbeat PrefillTPS into Rates.PrefillTPS: engine rolling means
+	// include tiny cached follow-up reads dominated by fixed overhead. Steady-state cold prefill
+	// speed is learned exclusively from >=8192-token reads in updateMetricsLocked (with recipe
+	// priors as the initial seed).
+	_ = priorPrefill
 
 	if becameReady {
 		// Clear any pending reservation for this recipe.
