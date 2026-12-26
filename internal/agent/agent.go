@@ -238,6 +238,14 @@ func (a *Agent) ReAdopt(ctx context.Context) error {
 			stateDirty = true
 			continue // drop stale handles when a recipe is removed or migrated (e.g. external -> systemd-scope)
 		}
+		if (h.Driver == lifecycle.DriverSystemdScope || h.Driver == lifecycle.DriverSystemdUnit) && h.UnitName == "" {
+			stateDirty = true
+			continue // never re-adopt an unbound starting handle as ready
+		}
+		if h.Driver == lifecycle.DriverProcess && h.PID <= 0 {
+			stateDirty = true
+			continue
+		}
 		reconciled, changed := reconcileHandleFromRecipe(h, rec)
 		if changed {
 			stateDirty = true
@@ -828,6 +836,7 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 	}
 
 	// Stop unwanted instances synchronously before launching replacements so VRAM is released cleanly.
+	blockedGPUs := make(map[string]bool)
 	for _, h := range toStop {
 		stopTimeout := 30 * time.Second
 		if h.StopTimeoutS > 0 {
@@ -836,12 +845,35 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 			}
 		}
 		stopCtx, cancel := context.WithTimeout(ctx, stopTimeout)
-		if err := a.mgr.Stop(stopCtx, h); err != nil {
-			a.logger.Printf("stop %s (%s): %v", h.InstanceID, h.Recipe, err)
-		}
+		stopErr := a.mgr.Stop(stopCtx, h)
 		cancel()
+		stillAlive := false
+		if stopErr != nil {
+			a.logger.Printf("stop %s (%s): %v", h.InstanceID, h.Recipe, stopErr)
+			checkCtx, checkCancel := context.WithTimeout(ctx, 5*time.Second)
+			stillAlive = a.mgr.UnitActive(checkCtx, h)
+			checkCancel()
+		}
 		a.mu.Lock()
+		if stillAlive {
+			// Keep the still-running instance tracked as draining so the next reconcile retries
+			// stopping it, and block any replacement from launching onto its GPUs.
+			if rec, ok := a.recipes[h.Recipe]; ok {
+				a.instances[h.InstanceID] = &managedInstance{
+					handle:  h,
+					recipe:  rec,
+					status:  types.InstanceDraining,
+					lastErr: stopErr.Error(),
+				}
+			}
+			for _, pci := range h.GPUs {
+				blockedGPUs[pci] = true
+			}
+		}
 		a.endStoppingGPUsLocked(h.GPUs)
+		if stillAlive {
+			a.persistStateLocked()
+		}
 		a.mu.Unlock()
 	}
 	if len(toStop) > 0 || len(toCancel) > 0 {
@@ -851,6 +883,24 @@ func (a *Agent) Reconcile(ctx context.Context, desired types.DesiredState) {
 	// Start newly desired instances asynchronously so heartbeat loop never blocks on slow loads.
 	for _, job := range toStart {
 		job := job
+		blocked := false
+		for _, pci := range job.di.GPUs {
+			if blockedGPUs[pci] {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			job.cancel()
+			a.mu.Lock()
+			if mi, ok := a.instances[job.di.InstanceID]; ok && mi.status == types.InstanceStarting {
+				delete(a.instances, job.di.InstanceID)
+				a.persistStateLocked()
+			}
+			a.mu.Unlock()
+			a.logger.Printf("defer start %s (%s): previous occupant still active on target GPU(s)", job.di.InstanceID, job.di.Recipe)
+			continue
+		}
 		go func() {
 			defer job.cancel()
 			spec := lifecycle.StartSpec{
@@ -937,7 +987,10 @@ func (a *Agent) persistStateLocked() {
 	}
 	st := lifecycle.EmptyState()
 	for id, mi := range a.instances {
-		if mi.status == types.InstanceReady || mi.status == types.InstanceStarting {
+		if mi.status == types.InstanceReady {
+			st.Instances[id] = mi.handle
+		} else if (mi.status == types.InstanceStarting || mi.status == types.InstanceDraining) &&
+			(mi.handle.Driver == lifecycle.DriverExternal || mi.handle.UnitName != "" || mi.handle.PID > 0) {
 			st.Instances[id] = mi.handle
 		}
 	}

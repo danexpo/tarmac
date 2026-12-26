@@ -643,6 +643,37 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 		return plan
 	}
 
+	planSpeculativeWarmup := func() *types.WarmupPlan {
+		if !pol.SpeculativeWarmup {
+			return nil
+		}
+		for _, cand := range eligible {
+			if cand.inst != nil || cand.explain.Warm || !cand.immediate {
+				continue
+			}
+			if cand.node.ID == chosen.node.ID {
+				continue // never double-book GPUs on the same node as the chosen placement
+			}
+			if len(cand.explain.EvictVictims) > 0 {
+				continue // free-capacity only, never evicts
+			}
+			if cand.qualityRank >= chosen.qualityRank {
+				continue // only warm strictly higher-ranked optimal placements
+			}
+			wKey := warmupKey(cand.node.ID, cand.recipe.Name)
+			if last, ok := st.WarmupLastAt[wKey]; ok && now.Sub(last).Seconds() < pol.WarmupCooldownS {
+				continue
+			}
+			return &types.WarmupPlan{
+				NodeID:       cand.node.ID,
+				Recipe:       cand.recipe.Name,
+				AssignedGPUs: cand.explain.AssignedGPUs,
+				RAMGB:        cand.recipe.Requires.RAMGB,
+			}
+		}
+		return nil
+	}
+
 	if chosen.inst != nil && chosen.explain.Warm {
 		// Route immediately to warm instance.
 		plan.Action = types.ActionRoute
@@ -651,35 +682,7 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 		explain.ChosenNode = chosen.node.ID
 		explain.ChosenRecipe = chosen.recipe.Name
 		explain.Reason = fmt.Sprintf("routed to warm %s/%s (score %.1fs, cached %d tok)", chosen.node.ID, chosen.recipe.Name, chosen.explain.TotalScoreS, chosen.explain.CachedTokens)
-
-		// Speculative background warmup: only when serving on a warm fallback and a higher-quality
-		// cold candidate exists with completely FREE capacity (zero evictions), not already starting,
-		// and past warmup cooldown.
-		if pol.SpeculativeWarmup {
-			for _, cand := range eligible {
-				if cand.inst != nil || cand.explain.Warm || !cand.immediate {
-					continue
-				}
-				if len(cand.explain.EvictVictims) > 0 {
-					continue // free-capacity only, never evicts
-				}
-				if cand.qualityRank >= chosen.qualityRank {
-					continue // only warm strictly higher-ranked optimal placements
-				}
-				wKey := warmupKey(cand.node.ID, cand.recipe.Name)
-				if last, ok := st.WarmupLastAt[wKey]; ok && now.Sub(last).Seconds() < pol.WarmupCooldownS {
-					continue
-				}
-				plan.SpeculativeWarmup = &types.WarmupPlan{
-					NodeID:       cand.node.ID,
-					Recipe:       cand.recipe.Name,
-					AssignedGPUs: cand.explain.AssignedGPUs,
-					RAMGB:        cand.recipe.Requires.RAMGB,
-				}
-				break
-			}
-		}
-
+		plan.SpeculativeWarmup = planSpeculativeWarmup()
 		plan.Explain = explain
 		return plan
 	}
@@ -687,6 +690,7 @@ func Decide(st *FleetState, req types.Request, pol Policy) types.Plan {
 	// Cold start (possibly with idle evictions).
 	plan.Action = types.ActionStartAndRoute
 	plan.EvictInstances = chosen.explain.EvictVictims
+	plan.SpeculativeWarmup = planSpeculativeWarmup()
 	explain.Action = types.ActionStartAndRoute
 	explain.ChosenNode = chosen.node.ID
 	explain.ChosenRecipe = chosen.recipe.Name

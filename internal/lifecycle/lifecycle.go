@@ -532,8 +532,11 @@ func (m *Manager) UnitActive(ctx context.Context, h Handle) bool {
 	if h.Driver == DriverProcess {
 		return m.processRunning(h)
 	}
-	if h.Driver == DriverExternal || h.UnitName == "" {
+	if h.Driver == DriverExternal {
 		return true
+	}
+	if h.UnitName == "" {
+		return false
 	}
 	return m.unitActive(ctx, h.UnitName, h.SystemUnit)
 }

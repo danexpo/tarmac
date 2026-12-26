@@ -204,6 +204,13 @@ func (a *coordinatorApp) runHousekeeping(ctx context.Context) {
 			if expired := a.engine.ReapExpiredLeases(); len(expired) > 0 {
 				a.logger.Printf("expired standalone leases: %v", expired)
 			}
+			if warmed := a.engine.ReconcileKeepWarm(); len(warmed) > 0 {
+				names := make([]string, 0, len(warmed))
+				for _, wp := range warmed {
+					names = append(names, wp.NodeID+"/"+wp.Recipe)
+				}
+				a.logger.Printf("keep_warm starting: %v", names)
+			}
 			a.engine.SweepStaleAgents(telemetry.DefaultSuspectAfter, telemetry.DefaultOfflineAfter)
 		}
 	}

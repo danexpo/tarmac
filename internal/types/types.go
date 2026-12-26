@@ -252,6 +252,7 @@ type LifecycleSpec struct {
 	HealthTimeoutS int               `yaml:"health_timeout_s,omitempty" json:"health_timeout_s,omitempty"`
 	StopTimeoutS   int               `yaml:"stop_timeout_s,omitempty" json:"stop_timeout_s,omitempty"`
 	TTLS           *int              `yaml:"ttl_s,omitempty" json:"ttl_s,omitempty"`
+	KeepWarm       bool              `yaml:"keep_warm,omitempty" json:"keep_warm,omitempty"`
 }
 
 // TelemetrySpec configures how the node agent scrapes live engine metrics.

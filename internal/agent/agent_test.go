@@ -348,3 +348,62 @@ protocol: { adapter: llm-api, upstream: "%s" }
 		t.Fatalf("expected 200 after probeExternalRecipes refresh, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestReAdoptDropsEmptyUnitStartingHandle(t *testing.T) {
+	tmp := t.TempDir()
+	recipesDir := filepath.Join(tmp, "recipes")
+	if err := os.MkdirAll(recipesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	recipeYAML := `
+recipe: ds4-pc
+model: deepseek
+capabilities: { context: 524288, slots: 1 }
+requires: { devices: ["0000:0c:00.0"], backend: rocm, min_free_vram_gb: 14, ram_gb: 96 }
+priors: { cold_load_s: 34, prefill_tps: 860, decode_tps: 41 }
+lifecycle:
+  driver: systemd-scope
+  command: ["/bin/true"]
+  health_url: "http://127.0.0.1:${PORT}/health"
+telemetry: { adapter: proxy-only }
+protocol: { adapter: llm-api, upstream: "http://127.0.0.1:${PORT}" }
+`
+	if err := os.WriteFile(filepath.Join(recipesDir, "ds4-pc.yaml"), []byte(recipeYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	statePath := filepath.Join(tmp, "agent-state.json")
+	store := lifecycle.NewStateStore(statePath)
+	st := lifecycle.EmptyState()
+	st.Instances["inst_ds4-pc"] = lifecycle.Handle{
+		InstanceID: "inst_ds4-pc",
+		Recipe:     "ds4-pc",
+		Driver:     lifecycle.DriverSystemdScope,
+		UnitName:   "", // saved mid-start before unit bound
+		Port:       18100,
+		GPUs:       []string{"0000:0c:00.0"},
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+
+	ag, err := New(Config{
+		NodeID:        "node-rocm",
+		ClusterSecret: []byte("test-secret"),
+		RecipesDir:    recipesDir,
+		StatePath:     statePath,
+		Manager:       lifecycle.NewManager(lifecycle.NewFakeSystemd()),
+		Logger:        log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	if err := ag.ReAdopt(context.Background()); err != nil {
+		t.Fatalf("ReAdopt: %v", err)
+	}
+	ag.mu.Lock()
+	defer ag.mu.Unlock()
+	if _, exists := ag.instances["inst_ds4-pc"]; exists {
+		t.Fatalf("expected unbound empty-unit handle to be dropped, still present: %+v", ag.instances["inst_ds4-pc"])
+	}
+}

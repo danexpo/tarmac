@@ -769,3 +769,16 @@ func TestExecRunnerLogTailIncludedOnStartupFailure(t *testing.T) {
 		t.Fatalf("expected log snippet in error, got: %v", err)
 	}
 }
+
+func TestUnitActiveRejectsEmptyUnitForSystemdDrivers(t *testing.T) {
+	m := NewManager(NewFakeSystemd())
+	if m.UnitActive(context.Background(), Handle{InstanceID: "i1", Driver: DriverSystemdScope, UnitName: ""}) {
+		t.Fatal("expected empty systemd-scope unit name to report inactive")
+	}
+	if m.UnitActive(context.Background(), Handle{InstanceID: "i2", Driver: DriverSystemdUnit, UnitName: ""}) {
+		t.Fatal("expected empty systemd-unit unit name to report inactive")
+	}
+	if !m.UnitActive(context.Background(), Handle{InstanceID: "i3", Driver: DriverExternal, UnitName: ""}) {
+		t.Fatal("expected external driver handle with empty unit name to report active")
+	}
+}

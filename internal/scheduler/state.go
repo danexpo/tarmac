@@ -248,7 +248,16 @@ func evictCostForInstance(node *types.NodeState, inst *types.InstanceState, now 
 	}
 
 	rebuildS := reloadS + float64(cachedSum)/prefillTPS
-	cost := rebuildS * pol.decay(idleS)
+	isPinnedTTL := hasRecipe && recipe.Lifecycle.TTLS != nil && *recipe.Lifecycle.TTLS == 0
+	var cost float64
+	if isPinnedTTL {
+		// Pinned recipes (ttl_s: 0) keep their cold-load reload cost undecayed so short
+		// bursts of other models prefer idle overflow nodes instead of evicting heavy loads;
+		// only the cached-KV value decays with idle time.
+		cost = reloadS + (float64(cachedSum)/prefillTPS)*pol.decay(idleS)
+	} else {
+		cost = rebuildS * pol.decay(idleS)
+	}
 
 	if inst.SpeculativeUnused {
 		return cost * 0.25
