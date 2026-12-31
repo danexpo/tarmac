@@ -198,6 +198,57 @@ func TestReapExpiredLeasesHonorsTTLAndRestoresPrevious(t *testing.T) {
 	}
 }
 
+// Agents echo leases back without expiry or restore flags; a heartbeat must not erase the coordinator's copy.
+func TestHeartbeatKeepsLeaseExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 4, 22, 50, 0, 0, time.UTC)
+	st := makeTestFleet(now)
+	eng := NewEngine(st, DefaultPolicy())
+
+	grant := func(node string, ttl int) string {
+		t.Helper()
+		g, err := eng.RequestLease(LeaseRequest{
+			NodeID: node, Owner: "dan", Purpose: "eval", GPUCount: 1, TTLSeconds: ttl, RestorePrevious: ttl > 0,
+		})
+		if err != nil {
+			t.Fatalf("RequestLease on %s failed: %v", node, err)
+		}
+		return g.LeaseID
+	}
+	timed, open := grant("node-cuda", 60), grant("node-rocm", 0)
+	beat := func() {
+		for node, id := range map[string]string{"node-cuda": timed, "node-rocm": open} {
+			eng.ApplyAgentHeartbeat(types.AgentHeartbeat{
+				NodeID: node, GPUs: st.Nodes[node].GPUs,
+				ObservedLeases: []types.ObservedLease{{LeaseID: id, Owner: "dan", Purpose: "eval", Active: true}},
+			})
+		}
+	}
+
+	eng.SetNow(now.Add(20 * time.Second))
+	beat()
+	for _, l := range eng.ListLeases() {
+		switch l.ID {
+		case timed:
+			if !l.ExpiresAt.Equal(now.Add(60*time.Second)) || l.EstRemaining != 40*time.Second || !l.RestorePrevious {
+				t.Fatalf("timed lease lost its terms after a heartbeat: %+v", l)
+			}
+		case open:
+			if !l.ExpiresAt.IsZero() || l.EstRemaining != 0 {
+				t.Fatalf("lease without a TTL gained an expiry: %+v", l)
+			}
+		}
+	}
+	if exp := eng.ReapExpiredLeases(); len(exp) != 0 {
+		t.Fatalf("expected none expired at +20s, got %v", exp)
+	}
+
+	eng.SetNow(now.Add(61 * time.Second))
+	beat()
+	if exp := eng.ReapExpiredLeases(); len(exp) != 1 || exp[0] != timed {
+		t.Fatalf("expected only %s expired at +61s, got %v", timed, exp)
+	}
+}
+
 func TestUnloadRefusesStartingAndStaleHeartbeatCannotRevive(t *testing.T) {
 	now := time.Date(2026, 12, 4, 22, 55, 0, 0, time.UTC)
 	st := makeTestFleet(now)

@@ -503,7 +503,7 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 				}
 			}
 		}
-		node.Leases[ol.LeaseID] = &types.LeaseState{
+		lease := &types.LeaseState{
 			ID:             ol.LeaseID,
 			NodeID:         hb.NodeID,
 			Owner:          ol.Owner,
@@ -513,6 +513,15 @@ func (e *Engine) ApplyAgentHeartbeat(hb types.AgentHeartbeat) types.DesiredState
 			Active:         ol.Active,
 			EstRemaining:   time.Duration(ol.EstRemainingMS) * time.Millisecond,
 		}
+		// Expiry and restore are the coordinator's: agents do not report them, so carry them over.
+		if prev, ok := node.Leases[ol.LeaseID]; ok {
+			lease.ExpiresAt = prev.ExpiresAt
+			lease.RestorePrevious = prev.RestorePrevious
+			if !prev.ExpiresAt.IsZero() {
+				lease.EstRemaining = max(0, prev.ExpiresAt.Sub(now))
+			}
+		}
+		node.Leases[ol.LeaseID] = lease
 	}
 	// If the agent reports a previously desired lease as released (not observed after revision applied),
 	// keep coordinator-created leases until explicitly released or expired unless hb.LastRevision >= nd.revision.
